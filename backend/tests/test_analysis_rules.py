@@ -306,10 +306,40 @@ def test_plastics_roles_need_their_own_words():
 
 
 @pytest.mark.parametrize("text,want", [
-    ("X is a shop-front maker.", True), ("株式会社ヰセキ東北 is a farm machinery dealer based in Yamagata, Japan.", True),
+    ("X is a shop-front maker.", True), ("株式会社テスト農機 is a farm machinery dealer based in Sendai, Japan.", True),
     ("株式会社は山形県にある農業機械販売会社です。", False), ("Die Firma ist ein Hersteller in Köln und verkauft Maschinen.", False),
     ("La empresa es un fabricante de maquinaria en Madrid.", False), ("", False),
+    ("De Witte Akker is een biologisch varkensbedrijf in Nederland dat vlees aan consumenten verkoopt.", False),
+    ("Nordwerk Gesellschaft für Pumpen und Industrietechnik mbH supplies pumps and industrial equipment.", True),
+    ("Acme Van Fitters Ltd provides van installation services.", True),
+    ("Explotaciones Campo Del Sol operates as a crop farm in Villa La Nueva, Spain.", True),
+    ("Commune Les Trois Moulins is a municipal administration in Les Trois-Moulins, France.", True),
+    ("Funeral directors in Testford, UK, offering traditional funeral services since 1912.", True),
 ])
 def test_is_the_description_english(text, want):
     from backend.core.description_writer import is_english
     assert is_english(text) is want
+
+
+def test_a_description_that_is_not_english_is_never_shown():
+    from backend.core.description_writer import tidy_description
+    assert tidy_description("山田商店は東京都にある総合小売店です。") == ""
+    assert tidy_description("Die Firma ist ein Hersteller in Köln und verkauft Maschinen.") == ""
+    assert tidy_description("Dalton Seeds is a seed company based in Leeds.") == "Dalton Seeds is a seed company based in Leeds."
+
+
+async def test_description_finder_falls_back_to_english(monkeypatch):
+    """Asked three times; still not English: a plain English sentence from the file."""
+    from backend.core import description_writer as dw, structured_output as so
+    answers = iter([{"description": "株式会社は山形県にある農業機械販売会社です。"}] * 3)
+
+    async def complete(router, **kw):
+        class R:
+            choices = [type("C", (), {"message": type("M", (), {"content": __import__("json").dumps(next(answers))})()})()]
+            usage = None
+        return R()
+
+    monkeypatch.setattr(so, "complete", complete)
+    monkeypatch.setattr(so, "_capture_usage", lambda *a, **k: __import__("asyncio").sleep(0))
+    text = await dw.describe_company(None, "Sato Farm Machines", "Sendai, Japan", None, READ)
+    assert text == dw.basic_description("Sato Farm Machines", "Sendai, Japan") and dw.is_english(text)

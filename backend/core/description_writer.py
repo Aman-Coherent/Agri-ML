@@ -197,14 +197,30 @@ def _drop_bad_parts(sentence: str) -> str:
 
 
 _ENGLISH_RE = re.compile(
-    r"\b(?:is an?|the|and|of|for|with|based|that|from|its?|which|offers?|provides?|sells?|makes?|company|located|an)\b", re.I
+    r"\b(?:is an?|the|and|of|for|with|based|that|from|its?|which|offers?|provides?|sells?|makes?|company|located|an|"
+    r"operates?|speciali[sz]\w*|supplies|produces?|manufactures?|distributes?|services|products|customers)\b",
+    re.I,
 )
 _OTHER_SCRIPT_RE = re.compile(r"[\u0370-\u05ff\u0600-\u06ff\u0900-\u0dff\u0e00-\u0eff\u1100-\u11ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+# Small words of German, French, Spanish, Italian, Dutch and Portuguese.
+_FOREIGN_RE = re.compile(
+    r"\b(?:der|die|das|und|ist|ein|eine|mit|für|von|zu|den|le|la|les|et|est|une|des|pour|avec|du|el|los|las|es|una|"
+    r"para|con|del|y|il|della|di|è|per|che|het|een|van|en|voor|met|o|os|uma|com|do|da|não|"
+    r"dat|aan|zich|zijn|wordt|bij|sich|auf|im|werden|bei|sur|dans|qui|que|por|se|nel|sono)\b",
+    re.I,
+)
 
 
 def is_english(text: str) -> bool:
-    """Names may be in any script; the sentences around them may not."""
-    return bool(_ENGLISH_RE.search(text)) and len(_OTHER_SCRIPT_RE.findall(text)) < len(text) / 3
+    """Is this description written in English? Names may be in any script
+    ("株式会社テスト農機 is a farm machinery dealer"); the sentences around them
+    may not. Short English notes without small words still count."""
+    if not text.strip() or len(_OTHER_SCRIPT_RE.findall(text)) >= len(text) / 3:
+        return False
+    english, foreign = len(_ENGLISH_RE.findall(text)), len(_FOREIGN_RE.findall(text))
+    # Company names bring foreign words into English text ("Gesellschaft für
+    # Pumpen und ..."), so English words count three times.
+    return foreign < 2 if english == 0 else foreign < 3 * english
 
 
 def description_violations(text: str) -> list[str]:
@@ -245,7 +261,15 @@ def tidy_description(text: str | None) -> str:
     """Deterministic clean-up of the phrasing description_violations() flags.
     Clean text comes back unchanged (apart from whitespace and typographic
     punctuation). A sentence that still breaks the rules after its removable
-    clauses are cut is dropped. "" when nothing factual is left."""
+    clauses are cut is dropped. "" when nothing factual is left, or when it is
+    not in English."""
+    text = _tidy(text)
+    # Descriptions must be English. "" makes every caller use an English
+    # sentence instead (basic_description, or one made of checked products).
+    return text if is_english(text) else ""
+
+
+def _tidy(text: str | None) -> str:
     if not text:
         return ""
     text = " ".join(text.replace("**", "").translate(_HYPHENS).split())
@@ -416,6 +440,8 @@ class CompanyDescription(BaseModel):
         if problems and not context.get("final_attempt"):
             raise ValueError("description breaks the DESCRIPTION rules: " + "; ".join(problems))
         self.description = tidy_description(text)
+        if not self.description and not is_english(text) and context.get("final_attempt"):
+            return self  # still not English after being asked: describe_company writes an English sentence
         if not self.description:
             # Nothing but "not agriculture" / "no evidence" talk - fail the
             # company (it can be retried) rather than store a blank.
@@ -477,4 +503,6 @@ async def describe_company(
         # counts hidden reasoning here too).
         max_tokens=1200,
     )
-    return result.description or None
+    if not result.source_is_company:
+        return None
+    return result.description or basic_description(company_name, location)
