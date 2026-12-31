@@ -145,6 +145,7 @@ async def generate_structured(
     max_retries: int = 2,
     extra_params: dict | None = None,
     validation_context: dict | None = None,
+    prefer_model: str | None = None,
 ) -> T:
     """Calls the LLM in `json_object` mode and validates the result against
     `schema_cls`, retrying with a corrective follow-up message up to
@@ -169,7 +170,10 @@ async def generate_structured(
     `validation_context` is passed to pydantic as `context=` so a schema's
     validators can check the output against call-specific facts (e.g. the
     company's own name); `final_attempt` (True on the last try) is added to
-    it automatically."""
+    it automatically.
+
+    `prefer_model`: a model group tried first on every attempt; `model`
+    answers when it can't (see ai_capacity.complete)."""
     working_messages = list(messages)
     last_error: Exception | None = None
     last_raw: str | None = None
@@ -179,6 +183,7 @@ async def generate_structured(
         try:
             response = await complete(
                 router,
+                prefer=prefer_model,
                 model=model,
                 messages=working_messages,
                 response_format={"type": "json_object"},
