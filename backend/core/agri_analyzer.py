@@ -38,6 +38,7 @@ from backend.core.description_writer import (
     SOURCE_RULES,
     basic_description,
     is_english,
+    keep_known_numbers,
     tidy_description,
     user_prompt,
 )
@@ -222,6 +223,7 @@ def _resolve(
         for n, p in enumerate(facts.products, start=first_product)
     ]
     description = tidy_description(facts.description) if is_english(facts.description) else ""
+    description = keep_known_numbers(description, url_read.markdown, company_name, location)
     return AgriProfile(
         description=description or _fallback_description(company_name, location, products),
         confidence=confidence_level(url_read, len(products)),

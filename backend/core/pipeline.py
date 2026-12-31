@@ -64,7 +64,9 @@ async def process_company(
         return await read_website(company_name, candidate, must_show_name=True, **read_options)
 
     async def web_search() -> UrlReadResult:
-        return await find_by_search(company_name, place, redis=redis, search_pool=search_pool)
+        return await find_by_search(
+            company_name, place, redis=redis, search_pool=search_pool, own_site_only=mode == DESCRIPTION_MODE
+        )
 
     def finish(url_read: UrlReadResult, **fields) -> CompanyResult:
         return CompanyResult(

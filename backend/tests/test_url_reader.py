@@ -99,3 +99,53 @@ async def test_failed_search_is_marked_busy_not_finished(monkeypatch):
     monkeypatch.setattr(ur, "_browser_search", busy)
     r = await ur.find_by_search("X", None, search_pool=Pool())
     assert not r.success and r.search_busy
+
+
+@pytest.mark.parametrize("name,url,want", [
+    ("Kelterei Mustermann GmbH", "https://www.kelterei-mustermann.de", True),
+    ("Mustermühle Bäckerbedarf GmbH", "https://mustermuehle.de", True),
+    ("Bäckerei Großmuster", "https://grossmuster-baeckerei.de/kontakt", True),
+    ("QXT Testhandel GmbH", "https://qxt.eu", True),
+    ("QXT Testhandel GmbH", "https://testhandel.eu", True),
+    ("QXT GmbH", "https://aqxt.eu", False),
+    # A parent group, a directory, an unrelated business sharing a common word.
+    ("Deutsche Musterwerke GmbH", "https://www.example-steel-group.com", False),
+    ("Musterfirma Peters", "https://www.firmenverzeichnis.de/musterfirma-peters", False),
+    ("Deutsche Stahl Handel GmbH", "https://deutsche-bank.de", False),
+])
+def test_a_found_address_must_carry_the_company_name(name, url, want):
+    from backend.core.site_checks import domain_has_name
+    assert domain_has_name(name, url) is want
+
+
+async def test_description_finder_uses_only_the_company_own_website(monkeypatch):
+    """Web search for a Description Finder company: never the search report
+    itself, and never a site whose address is not the company's."""
+    class Pool:
+        def __bool__(self): return True
+
+    reports = iter([
+        "Official website: none\nZyqlonbau Pexmora GmbH builds sheds (dir.test/zyqlonbau).",
+        "Official website: https://www.example-group.com\nZyqlonbau Pexmora GmbH builds sheds.",
+        "Official website: https://www.zyqlonbau-pexmora.de\nZyqlonbau Pexmora GmbH builds sheds.",
+        "Official website: none\nZyqlonbau Pexmora GmbH builds sheds.",
+    ])
+
+    async def search(*a, **k):
+        return ur.UrlReadResult(pages=[SourcePage(url="search", text=next(reports))], source=ur.UrlReadSource.WEB_SEARCH, success=True)
+
+    read = []
+
+    async def read_website(name, url, **k):
+        read.append(url)
+        return ur.UrlReadResult(pages=[SourcePage(url=url, text="Zyqlonbau Pexmora GmbH")], source=ur.UrlReadSource.DIRECT_FETCH, success=True)
+
+    monkeypatch.setattr(ur, "_browser_search", search)
+    monkeypatch.setattr(ur, "read_website", read_website)
+    find = lambda **k: ur.find_by_search("Zyqlonbau Pexmora GmbH", None, search_pool=Pool(), **k)
+    assert (await find(own_site_only=True)).error == "web_search_no_own_website"
+    assert (await find(own_site_only=True)).error == "web_search_site_not_own"
+    own = await find(own_site_only=True)
+    assert own.success and own.source == ur.UrlReadSource.DIRECT_FETCH and read == ["https://www.zyqlonbau-pexmora.de"]
+    # The agriculture analysis still accepts the report (its products need proof quotes).
+    assert (await find()).source == ur.UrlReadSource.WEB_SEARCH
