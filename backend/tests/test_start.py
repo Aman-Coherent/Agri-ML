@@ -33,3 +33,12 @@ def test_backend_and_worker_can_start_at_the_same_moment(tmp_path):
     con = sqlite3.connect(tmp_path / "app.db")
     assert "problem" in {row[1] for row in con.execute("PRAGMA table_info(user_api_keys)")}
     con.close()
+
+
+def test_the_website_works_on_both_names_of_this_pc():
+    """Found live: the start window links to 127.0.0.1:3001, the backend only
+    accepted localhost:3001, and the dashboard said "Failed to fetch"."""
+    from backend.config import Settings
+    assert Settings(CORS_ORIGINS="http://localhost:3001").cors_origins_list == ["http://localhost:3001", "http://127.0.0.1:3001"]
+    assert Settings(CORS_ORIGINS="http://127.0.0.1:3001").cors_origins_list == ["http://127.0.0.1:3001", "http://localhost:3001"]
+    assert Settings(CORS_ORIGINS="https://agri.example.com").cors_origins_list == ["https://agri.example.com"]

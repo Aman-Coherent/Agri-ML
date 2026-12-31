@@ -69,7 +69,13 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins_list(self) -> list[str]:
-        return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+        origins = [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+        # localhost and 127.0.0.1 are both this PC. The start window links to
+        # 127.0.0.1 (the website listens only there), so accept both spellings.
+        same_pc = [o.replace("//localhost", "//127.0.0.1") for o in origins] + [
+            o.replace("//127.0.0.1", "//localhost") for o in origins
+        ]
+        return list(dict.fromkeys(origins + same_pc))
 
 
 @lru_cache
