@@ -56,6 +56,13 @@ from backend.core.model_catalog import (
 # provider while the other's free quota sits idle.
 AGRI_MODEL = "agri"
 QUALITY_MODEL = "quality"  # user's Claude/OpenAI/custom key, if configured - fallback only
+# Description Finder jobs: the biggest free model writes each description
+# while it has quota (it translated German technical terms best in a test);
+# the AGRI_MODEL group answers at once when it is busy or used up - see
+# ai_capacity.complete(prefer=...). Its deployments are then NOT in AGRI_MODEL,
+# so each (key, model) quota is counted in one place only.
+BEST_MODEL = "best"
+BEST_MODEL_TAG = "gpt-oss-120b"
 
 # Mistral bills cached-prefix tokens at 10% instead of 100% when every call
 # shares the same `prompt_cache_key`. agri_analyzer's system prompt (rules +
@@ -165,12 +172,16 @@ def _add_fanout(
         model_list.append(_deployment(model_name_group, key_ref, api_key, spec, extra_litellm_params))
 
 
-def build_router(user_keys: list[dict] | None = None, prompt_cache_key: str = MISTRAL_PROMPT_CACHE_KEY) -> Router:
+def build_router(
+    user_keys: list[dict] | None = None, prompt_cache_key: str = MISTRAL_PROMPT_CACHE_KEY, prefer_best: bool = False
+) -> Router:
     """
     user_keys: list of {"id": str, "provider": "claude"|"openai"|"custom"|"groq"|"mistral",
                           "api_key": str, "model_name": str|None, "base_url": str|None}
     prompt_cache_key: Mistral's cache key for the static prompt this job sends
     (one router is built per job, and every job runs one kind of prompt).
+    prefer_best: put the BEST_MODEL_TAG deployments in their own BEST_MODEL
+    group (Description Finder jobs).
     """
     user_keys = [uk for uk in (user_keys or []) if uk.get("api_key")]
 
@@ -195,6 +206,9 @@ def build_router(user_keys: list[dict] | None = None, prompt_cache_key: str = MI
                 # Web search only runs on these models, and shares their small
                 # daily quota. Mistral can do the analysis; it can't search.
                 specs = [s for s in specs if s.tag not in GROQ_SEARCH_TAGS]
+            if prefer_best:
+                _add_fanout(model_list, BEST_MODEL, key_ref, api_key, [s for s in specs if s.tag == BEST_MODEL_TAG])
+                specs = [s for s in specs if s.tag != BEST_MODEL_TAG]
             _add_fanout(model_list, AGRI_MODEL, key_ref, api_key, specs)
         elif provider == "mistral":
             _add_fanout(

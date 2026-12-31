@@ -88,9 +88,20 @@ def _temporary(exc: Exception) -> bool:
     )
 
 
-async def complete(router: Router, **kwargs):
-    """router.acompletion(), but patient. See the module docstring."""
+async def complete(router: Router, *, prefer: str | None = None, **kwargs):
+    """router.acompletion(), but patient. See the module docstring.
+
+    `prefer`: a model group asked first, once and without waiting. When it is
+    busy, out of quota or fails, the `model` group answers straight away."""
     capacity: Capacity | None = getattr(router, "capacity", None)
+    if prefer and prefer in (getattr(router, "model_names", None) or []):
+        try:
+            response = await router.acompletion(**{**kwargs, "model": prefer, "num_retries": 0})
+            if capacity is not None:
+                capacity.last_answer = time.monotonic()
+            return response
+        except Exception:  # noqa: BLE001 - the `model` group takes over
+            pass
     if capacity is None:
         return await router.acompletion(**kwargs)
     own_errors, pause, waiting = 0, 2.0, False

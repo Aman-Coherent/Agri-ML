@@ -29,7 +29,7 @@ from functools import lru_cache
 from litellm import Router
 from pydantic import BaseModel, Field, ValidationInfo, model_validator
 
-from backend.core.llm_router import AGRI_MODEL
+from backend.core.llm_router import AGRI_MODEL, BEST_MODEL
 from backend.core.models import UrlReadResult, UrlReadSource
 from backend.core.structured_output import generate_about_source, schema_hint
 
@@ -564,6 +564,7 @@ async def describe_company(
         AGRI_MODEL,
         schema_cls=CompanyDescription,
         validation_context={"source": url_read.markdown},
+        prefer_model=BEST_MODEL,
         temperature=0.1,
         # ~150 tokens of JSON, plus headroom for reasoning models (gpt-oss
         # counts hidden reasoning here too).

@@ -230,6 +230,7 @@ class JobEngine:
         router = build_router(
             user_keys,
             prompt_cache_key=DESCRIPTION_PROMPT_CACHE_KEY if mode == DESCRIPTION_MODE else MISTRAL_PROMPT_CACHE_KEY,
+            prefer_best=mode == DESCRIPTION_MODE,
         )
         # Dynamic attribute (not a real litellm.Router field) so
         # structured_output.generate_structured can record per-key usage

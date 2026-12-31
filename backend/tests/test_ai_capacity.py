@@ -217,3 +217,30 @@ async def test_text_that_can_never_fit_a_free_key_is_shortened_before_asking(ai)
     assert not router.capacity.fits([{"role": "user", "content": read.markdown}])
     text = await asyncio.wait_for(describe_company(router, "Acme", "Wuhan", None, read), 30)
     assert text and len(ai.calls) == 1
+
+
+async def test_descriptions_ask_the_biggest_free_model_first(ai):
+    router = build_router(keys(groq=2), prefer_best=True)
+    best = {m["model_info"]["id"] for m in router.model_list if m["model_name"] == llm_router.BEST_MODEL}
+    others = {m["model_info"]["id"] for m in router.model_list if m["model_name"] == AGRI_MODEL}
+    assert best and all(d.endswith(llm_router.BEST_MODEL_TAG) for d in best)
+    assert not any(d.endswith(llm_router.BEST_MODEL_TAG) for d in others)  # each quota counted once
+    answer = await complete(router, prefer=llm_router.BEST_MODEL, model=AGRI_MODEL, messages=[{"role": "user", "content": "hi"}], max_tokens=5)
+    assert answer.choices and ai.calls[-1][1].endswith(llm_router.BEST_MODEL_TAG)
+    # Other jobs (the agriculture analysis) are unchanged.
+    plain = build_router(keys(groq=1))
+    assert llm_router.BEST_MODEL not in plain.model_names
+
+
+async def test_when_the_biggest_model_is_used_up_the_others_answer_at_once(ai):
+    used_up = {"error": {"message": "Rate limit reached for model on tokens per day (TPD): Limit 200000. Please try again in 40m0s.",
+                         "type": "tokens", "code": "rate_limit_exceeded"}}
+    ai.answer = lambda key, model, body: (429, used_up) if model.endswith(llm_router.BEST_MODEL_TAG) else (200, None)
+    router = build_router(keys(groq=2), prefer_best=True)
+    for _ in range(3):
+        answer = await asyncio.wait_for(
+            complete(router, prefer=llm_router.BEST_MODEL, model=AGRI_MODEL, messages=[{"role": "user", "content": "hi"}], max_tokens=5), 10)
+        assert answer.choices and not ai.calls[-1][1].endswith(llm_router.BEST_MODEL_TAG)
+    big = [m for _, m in ai.calls if m.endswith(llm_router.BEST_MODEL_TAG)]
+    assert len(big) <= 2  # each used-up key is asked once, then left to rest
+    assert router.capacity.waiting == 0
