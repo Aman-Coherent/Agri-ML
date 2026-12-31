@@ -30,10 +30,12 @@ function GitHubIcon() {
   );
 }
 
-export function SignInForm() {
+export function SignInForm({ google, github }: { google: boolean; github: boolean }) {
   const router = useRouter();
   const params = useSearchParams();
-  const callbackUrl = params.get("callbackUrl") || "/dashboard";
+  // Only a page of this app: never forward to an address someone put in a link.
+  const wanted = params.get("callbackUrl") ?? "";
+  const callbackUrl = /^\/(?![/\\])/.test(wanted) ? wanted : "/dashboard";
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
@@ -63,21 +65,28 @@ export function SignInForm() {
         </p>
       </div>
 
-      <div className="grid grid-cols-2 gap-3">
-        <Button variant="outline" onClick={() => signIn("google", { callbackUrl })}>
-          <GoogleIcon /> Google
-        </Button>
-        <Button variant="outline" onClick={() => signIn("github", { callbackUrl })}>
-          <GitHubIcon /> GitHub
-        </Button>
-      </div>
-
-      <div className="relative">
-        <Separator />
-        <span className="absolute inset-x-0 -top-2.5 mx-auto w-fit bg-background px-2 text-xs text-muted-foreground">
-          OR CONTINUE WITH EMAIL
-        </span>
-      </div>
+      {(google || github) && (
+        <>
+          <div className="grid grid-flow-col auto-cols-fr gap-3">
+            {google && (
+              <Button variant="outline" onClick={() => signIn("google", { callbackUrl })}>
+                <GoogleIcon /> Google
+              </Button>
+            )}
+            {github && (
+              <Button variant="outline" onClick={() => signIn("github", { callbackUrl })}>
+                <GitHubIcon /> GitHub
+              </Button>
+            )}
+          </div>
+          <div className="relative">
+            <Separator />
+            <span className="absolute inset-x-0 -top-2.5 mx-auto w-fit bg-background px-2 text-xs text-muted-foreground">
+              OR WITH E-MAIL
+            </span>
+          </div>
+        </>
+      )}
 
       <form onSubmit={handleCredentials} className="space-y-4">
         <div className="space-y-2">

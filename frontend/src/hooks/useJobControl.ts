@@ -3,93 +3,40 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
-import { api, ApiError } from "@/lib/api";
+import { api, type JobScope } from "@/lib/api";
 
-function handleError(err: unknown) {
-  const message = err instanceof ApiError ? err.message : (err as Error)?.message;
-  toast.error(message || "Something went wrong");
-}
-
-export function useStartJob(token: string | null) {
+/** Every button that starts or stops work on a project. */
+export function useJobControl(token: string | null, projectId: string) {
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (body: { project_id: string; mode?: string; concurrency?: number }) => {
-      if (!token) throw new Error("Please wait a moment for your session to load.");
-      return api.createJob(token, body);
+
+  const action = useMutation({
+    mutationFn: async ({ run }: { run: (token: string) => Promise<unknown>; done: string }) => {
+      if (!token) throw new Error("Please wait a moment, the page is still loading.");
+      return run(token);
     },
-    onError: handleError,
-    onSuccess: (_data, variables) => {
-      queryClient.invalidateQueries({ queryKey: ["projects"] });
-      queryClient.invalidateQueries({ queryKey: ["jobs", variables.project_id] });
-      toast.success("Job started");
+    onSuccess: (_data, { done }) => toast.success(done),
+    onError: (err: Error) => toast.error(err.message || "Something went wrong. Please try again."),
+    onSettled: () => {
+      for (const key of [["jobs", projectId], ["companies", projectId], ["stats", projectId], ["projects"]]) {
+        queryClient.invalidateQueries({ queryKey: key });
+      }
     },
   });
-}
 
-export function usePauseJob(token: string | null, jobId: string) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: () => {
-      if (!token) throw new Error("Please wait a moment for your session to load.");
-      return api.pauseJob(token, jobId);
-    },
-    onError: handleError,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["job", jobId] });
-      toast.info("Pausing job — current companies will finish first");
-    },
-  });
-}
+  const STARTED: Record<JobScope, string> = {
+    pending: "Started. You can close this page, the work continues.",
+    failed: "Trying the failed companies again.",
+    needs_source: "Looking again for a source for these companies.",
+  };
 
-export function useResumeJob(token: string | null, jobId: string) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: () => {
-      if (!token) throw new Error("Please wait a moment for your session to load.");
-      return api.resumeJob(token, jobId);
-    },
-    onError: handleError,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["job", jobId] });
-      toast.success("Job resumed");
-    },
-  });
-}
-
-export function useCancelJob(token: string | null, jobId: string) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: () => {
-      if (!token) throw new Error("Please wait a moment for your session to load.");
-      return api.cancelJob(token, jobId);
-    },
-    onError: handleError,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["job", jobId] });
-      toast.info("Stopping job — in-flight requests are being cancelled now");
-    },
-  });
-}
-
-export function useRetryFailed(token: string | null, jobId: string, projectId: string) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: () => {
-      if (!token) throw new Error("Please wait a moment for your session to load.");
-      return api.retryFailed(token, jobId);
-    },
-    onError: handleError,
-    onSuccess: (newJob) => {
-      // retry-failed creates a brand new job (see api.retryFailed) - refresh
-      // the project's job list so it picks up as the new "latest" job.
-      queryClient.invalidateQueries({ queryKey: ["job", jobId] });
-      queryClient.invalidateQueries({ queryKey: ["jobs", projectId] });
-      queryClient.invalidateQueries({ queryKey: ["projects"] });
-      queryClient.invalidateQueries({ queryKey: ["companies"] });
-      // At creation time `done` is pre-seeded with already-successful
-      // companies and everything else in scope is exactly the failed set,
-      // so total - done is the retried count.
-      toast.success(`Retrying ${Math.max(newJob.total - newJob.done, 0)} failed companies`);
-    },
-  });
+  return {
+    isBusy: action.isPending,
+    start: (what: JobScope) =>
+      action.mutate({ run: (t) => api.createJob(t, { project_id: projectId, what }), done: STARTED[what] }),
+    pause: (jobId: string) =>
+      action.mutate({ run: (t) => api.pauseJob(t, jobId), done: "Pausing. Everything finished so far is saved." }),
+    resume: (jobId: string) => action.mutate({ run: (t) => api.resumeJob(t, jobId), done: "Continuing." }),
+    stop: (jobId: string) =>
+      action.mutate({ run: (t) => api.cancelJob(t, jobId), done: "Stopping. Everything finished so far is saved." }),
+  };
 }

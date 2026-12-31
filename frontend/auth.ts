@@ -7,23 +7,26 @@ import Google from "next-auth/providers/google";
 
 import { authCookies } from "@/lib/auth-cookies";
 import { prisma } from "@/lib/prisma";
+import { findUserByEmail } from "@/lib/users";
 
 export const { handlers, signIn, signOut, auth } = NextAuth({
   adapter: PrismaAdapter(prisma),
   session: { strategy: "jwt" },
+  // The site only listens on this computer (see scripts/dev.mjs). Without
+  // this, login fails as soon as it is run with `next start`.
+  trustHost: true,
   cookies: authCookies,
   pages: {
     signIn: "/signin",
   },
   providers: [
-    Google({
-      clientId: process.env.AUTH_GOOGLE_ID,
-      clientSecret: process.env.AUTH_GOOGLE_SECRET,
-    }),
-    GitHub({
-      clientId: process.env.AUTH_GITHUB_ID,
-      clientSecret: process.env.AUTH_GITHUB_SECRET,
-    }),
+    // Only offered when they are set up (see the sign-in page).
+    ...(process.env.AUTH_GOOGLE_ID
+      ? [Google({ clientId: process.env.AUTH_GOOGLE_ID, clientSecret: process.env.AUTH_GOOGLE_SECRET })]
+      : []),
+    ...(process.env.AUTH_GITHUB_ID
+      ? [GitHub({ clientId: process.env.AUTH_GITHUB_ID, clientSecret: process.env.AUTH_GITHUB_SECRET })]
+      : []),
     Credentials({
       name: "Email and Password",
       credentials: {
@@ -31,12 +34,11 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
         password: { label: "Password", type: "password" },
       },
       authorize: async (credentials) => {
-        const email = credentials?.email as string | undefined;
-        const password = credentials?.password as string | undefined;
-        if (!email || !password) return null;
+        const password = credentials?.password;
+        if (typeof password !== "string" || !password) return null;
 
-        const user = await prisma.user.findUnique({ where: { email } });
-        if (!user || !user.passwordHash) return null;
+        const user = await findUserByEmail(credentials?.email);
+        if (!user?.passwordHash) return null;
 
         const valid = await bcrypt.compare(password, user.passwordHash);
         if (!valid) return null;

@@ -1,27 +1,34 @@
 from __future__ import annotations
 
-import json
 import time
-from datetime import datetime
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Literal
 
 from arq import ArqRedis
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.auth.jwt_verify import AuthenticatedUser, get_current_user
-from backend.core.job_engine import request_cancel, request_pause, request_resume
+from backend.core.job_control import request_cancel, request_pause, request_resume, run_lock_key
+from backend.core.job_engine import job_note_key, status_counts
 from backend.core.user_keys import ensure_required_keys
 from backend.db.database import get_session
 from backend.db.models import CompanyInput, Job, Project
 from backend.dependencies import arq_dependency, redis_dependency
+from backend.routers.utc_time import UtcTime
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
+ACTIVE_STATUSES = ("PENDING", "QUEUED", "RUNNING")
+
 
 class JobOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
     project_id: str
     status: str
@@ -30,20 +37,52 @@ class JobOut(BaseModel):
     total: int
     done: int
     failed: int
-    skipped: int
+    needs_source: int | None
     error_message: str | None
-    started_at: datetime | None
-    finished_at: datetime | None
-    created_at: datetime
-
-    class Config:
-        from_attributes = True
+    note: str | None = None  # why a running job is waiting right now
+    started_at: UtcTime | None
+    finished_at: UtcTime | None
+    created_at: UtcTime
 
 
 class CreateJobRequest(BaseModel):
     project_id: str
-    mode: str | None = None  # defaults to project.mode
     concurrency: int = 20
+    # "pending":      everything not processed yet, plus what failed before
+    # "failed":       only what failed before
+    # "needs_source": look again for a source for companies without one
+    what: Literal["pending", "failed", "needs_source"] = "pending"
+
+
+async def active_job(session: AsyncSession, project_id: str) -> Job | None:
+    result = await session.execute(
+        select(Job).where(Job.project_id == project_id, Job.status.in_(ACTIVE_STATUSES)).limit(1)
+    )
+    return result.scalars().first()
+
+
+@asynccontextmanager
+async def project_guard(redis: Redis, session: AsyncSession, project_id: str, doing: str):
+    """For anything that must not overlap with a running job (or with a
+    second click a moment later): start, resume, upload, delete."""
+    key = f"project_guard:{project_id}"
+    if not await redis.set(key, "1", nx=True, ex=300):
+        raise HTTPException(409, "Another action on this project is still in progress. Please wait a moment.")
+    try:
+        if await active_job(session, project_id):
+            raise HTTPException(409, f"This project is being processed right now. Stop the job first, then {doing}.")
+        yield
+    finally:
+        await redis.delete(key)
+
+
+async def _enqueue(session: AsyncSession, redis: Redis, arq_pool: ArqRedis, job: Job) -> None:
+    await request_resume(redis, job.id)
+    job.status = "QUEUED"
+    job.error_message = None
+    await session.commit()
+    # A fresh queue id every time: arq ignores an id it has seen before.
+    await arq_pool.enqueue_job("process_job", job.id, _job_id=f"job_{job.id}_{time.time_ns()}")
 
 
 @router.post("", response_model=JobOut)
@@ -51,52 +90,42 @@ async def create_and_start_job(
     body: CreateJobRequest,
     user: AuthenticatedUser = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
+    redis: Redis = Depends(redis_dependency),
     arq_pool: ArqRedis = Depends(arq_dependency),
 ):
     project = await session.get(Project, body.project_id)
     if project is None or project.user_id != user.id:
         raise HTTPException(404, "Project not found")
+    await ensure_required_keys(session, user.id, project.mode)
 
-    count_result = await session.execute(
-        select(CompanyInput).where(CompanyInput.project_id == project.id)
-    )
-    companies = count_result.scalars().all()
-    if not companies:
-        raise HTTPException(400, "Upload a CSV of companies before starting a job")
-    await ensure_required_keys(session, user.id, body.mode or project.mode)
-
-    concurrency = max(1, min(body.concurrency, 200))
-    already_done = sum(1 for c in companies if c.status == "done")
-
-    job = Job(
-        project_id=project.id,
-        user_id=user.id,
-        status="PENDING",
-        mode=body.mode or project.mode,
-        concurrency=concurrency,
-        total=len(companies),
-        # Pre-seed with work already completed in prior runs on this project,
-        # so the progress bar reflects reality immediately instead of
-        # dropping back to 0 while the engine silently skips those companies.
-        done=already_done,
-    )
-    session.add(job)
-    # Only normalize companies that haven't successfully completed yet. The
-    # job engine skips anything with status == "done" (backend/core/job_engine.py),
-    # so resetting *every* company here would silently discard all progress
-    # from prior runs on this project and force a full, wasteful reprocess.
-    # Previously "failed" companies are intentionally re-queued as "pending"
-    # so a new run gives them another chance automatically.
-    for c in companies:
-        if c.status != "done":
-            c.status = "pending"
-    await session.commit()
-    await session.refresh(job)
-
-    await arq_pool.enqueue_job("process_job", job.id, _job_id=f"job_{job.id}")
-    job.status = "QUEUED"
-    await session.commit()
-
+    async with project_guard(redis, session, project.id, "start a new run"):
+        counts = await status_counts(session, project.id)
+        if not counts:
+            raise HTTPException(400, "Upload a CSV of companies before starting a job")
+        again = {"pending": ("failed",), "failed": ("failed",), "needs_source": ("needs_source",)}[body.what]
+        if body.what != "pending" and not counts.get(body.what):
+            raise HTTPException(400, "There are no companies left to process again.")
+        await session.execute(
+            update(CompanyInput)
+            .where(CompanyInput.project_id == project.id, CompanyInput.status.in_(again))
+            .values(status="pending", error_message=None)
+        )
+        # A paused run is replaced by this one (it continues with the same
+        # companies), so it can't be resumed next to it later.
+        await session.execute(
+            update(Job).where(Job.project_id == project.id, Job.status == "PAUSED").values(status="CANCELLED")
+        )
+        counts = await status_counts(session, project.id)
+        job = Job(
+            project_id=project.id, user_id=user.id, status="PENDING", mode=project.mode,
+            concurrency=max(1, min(body.concurrency, 200)), total=sum(counts.values()),
+            # Already finished in earlier runs, so the progress bar starts
+            # where the project really is.
+            done=counts.get("done", 0), failed=counts.get("failed", 0), needs_source=counts.get("needs_source", 0),
+        )
+        session.add(job)
+        await session.flush()
+        await _enqueue(session, redis, arq_pool, job)
     return JobOut.model_validate(job)
 
 
@@ -105,9 +134,9 @@ async def get_job(
     job_id: str,
     user: AuthenticatedUser = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
+    redis: Redis = Depends(redis_dependency),
 ):
-    job = await _get_owned_job(session, job_id, user.id)
-    return JobOut.model_validate(job)
+    return await _with_note(redis, await _get_owned_job(session, job_id, user.id))
 
 
 @router.get("/project/{project_id}", response_model=list[JobOut])
@@ -115,11 +144,12 @@ async def list_jobs_for_project(
     project_id: str,
     user: AuthenticatedUser = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
+    redis: Redis = Depends(redis_dependency),
 ):
     result = await session.execute(
         select(Job).where(Job.project_id == project_id, Job.user_id == user.id).order_by(Job.created_at.desc())
     )
-    return [JobOut.model_validate(j) for j in result.scalars().all()]
+    return [await _with_note(redis, j) for j in result.scalars().all()]
 
 
 @router.post("/{job_id}/pause")
@@ -133,6 +163,9 @@ async def pause_job(
     if job.status != "RUNNING":
         raise HTTPException(400, f"Cannot pause a job in status {job.status}")
     await request_pause(redis, job_id)
+    if not await redis.exists(run_lock_key(job_id)):  # nothing is running it any more
+        job.status = "PAUSED"
+        await session.commit()
     return {"status": "pause_requested"}
 
 
@@ -145,16 +178,11 @@ async def resume_job(
     arq_pool: ArqRedis = Depends(arq_dependency),
 ):
     job = await _get_owned_job(session, job_id, user.id)
-    if job.status not in ("PAUSED", "FAILED"):
+    if job.status not in ("PAUSED", "FAILED", "CANCELLED"):
         raise HTTPException(400, f"Cannot resume a job in status {job.status}")
     await ensure_required_keys(session, user.id, job.mode)
-
-    await request_resume(redis, job_id)
-    job.status = "QUEUED"
-    job.error_message = None
-    await session.commit()
-
-    await arq_pool.enqueue_job("process_job", job.id, _job_id=f"job_{job.id}_resume_{int(time.time())}")
+    async with project_guard(redis, session, job.project_id, "resume"):
+        await _enqueue(session, redis, arq_pool, job)
     return {"status": "resumed"}
 
 
@@ -166,98 +194,24 @@ async def cancel_job(
     redis: Redis = Depends(redis_dependency),
 ):
     job = await _get_owned_job(session, job_id, user.id)
-    if job.status not in ("RUNNING", "QUEUED", "PAUSED"):
-        raise HTTPException(400, f"Cannot cancel a job in status {job.status}")
+    if job.status not in (*ACTIVE_STATUSES, "PAUSED"):
+        raise HTTPException(400, f"Cannot stop a job in status {job.status}")
     await request_cancel(redis, job_id)
-    if job.status != "RUNNING":
+    # A live worker sees the request within a second and finishes cleanly.
+    # With no worker holding the lock there is nobody to do that, so the job
+    # is closed right here.
+    if not await redis.exists(run_lock_key(job_id)):
         job.status = "CANCELLED"
+        job.finished_at = datetime.now(timezone.utc)
         await session.commit()
     return {"status": "cancel_requested"}
 
 
-@router.post("/{job_id}/retry-failed", response_model=JobOut)
-async def retry_failed_companies(
-    job_id: str,
-    user: AuthenticatedUser = Depends(get_current_user),
-    session: AsyncSession = Depends(get_session),
-    arq_pool: ArqRedis = Depends(arq_dependency),
-):
-    """Re-runs only the companies that failed in a previous job, as a brand
-    new Job row (never reusing the old job_id).
-
-    Reusing the old job_id would silently do nothing: the checkpoint file is
-    keyed by job_id and already contains a "failed" entry for every one of
-    these companies from the original run, so the engine's
-    `id not in completed_ids` resume-guard would skip them all over again -
-    a "retry" that retries nothing. A fresh job_id means a fresh (empty)
-    checkpoint, so the retried companies are guaranteed to actually run.
-    """
-    old_job = await _get_owned_job(session, job_id, user.id)
-    if old_job.status not in ("COMPLETED", "FAILED"):
-        raise HTTPException(
-            400,
-            f"Cannot retry failed companies while the job is {old_job.status}. "
-            "Wait for it to finish, or use Pause/Resume/Stop first.",
-        )
-    await ensure_required_keys(session, user.id, old_job.mode)
-
-    all_companies = list(
-        (
-            await session.execute(select(CompanyInput).where(CompanyInput.project_id == old_job.project_id))
-        )
-        .scalars()
-        .all()
-    )
-    failed_companies = [c for c in all_companies if c.status == "failed"]
-    if not failed_companies:
-        raise HTTPException(400, "No failed companies to retry")
-
-    # "Retry failed" must only ever touch failed companies - never silently
-    # sweep up companies that were never attempted at all. That can only
-    # happen if the *original* job never finished its full pass (e.g. it was
-    # cancelled early), which the COMPLETED/FAILED status check above should
-    # already rule out, but we double-check explicitly for safety.
-    never_attempted = sum(1 for c in all_companies if c.status not in ("done", "failed"))
-    if never_attempted:
-        raise HTTPException(
-            400,
-            f"{never_attempted} companies in this project were never processed yet. "
-            "Use Resume or Start new run to finish those first, then retry failed ones.",
-        )
-
-    already_done = sum(1 for c in all_companies if c.status == "done")
-    for c in failed_companies:
-        c.status = "pending"
-
-    new_job = Job(
-        project_id=old_job.project_id,
-        user_id=user.id,
-        status="PENDING",
-        mode=old_job.mode,
-        concurrency=old_job.concurrency,
-        total=len(all_companies),
-        done=already_done,
-    )
-    session.add(new_job)
-    await session.commit()
-    await session.refresh(new_job)
-
-    await arq_pool.enqueue_job("process_job", new_job.id, _job_id=f"job_{new_job.id}")
-    new_job.status = "QUEUED"
-    await session.commit()
-
-    return JobOut.model_validate(new_job)
-
-
-@router.get("/circuit-status/jina")
-async def jina_circuit_status(
-    user: AuthenticatedUser = Depends(get_current_user),
-    redis: Redis = Depends(redis_dependency),
-):
-    raw = await redis.get("circuit_status:jina_reader")
-    if raw is None:
-        return {"state": "CLOSED", "failures": 0, "reset_in_s": 0.0}
-    return json.loads(raw)
+async def _with_note(redis: Redis, job: Job) -> JobOut:
+    out = JobOut.model_validate(job)
+    if job.status == "RUNNING" and (note := await redis.get(job_note_key(job.id))):
+        out.note = note.decode() if isinstance(note, bytes) else note
+    return out
 
 
 async def _get_owned_job(session: AsyncSession, job_id: str, user_id: str) -> Job:

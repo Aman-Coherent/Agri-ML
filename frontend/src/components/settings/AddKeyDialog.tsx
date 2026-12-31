@@ -24,7 +24,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { api, ApiError } from "@/lib/api";
+import { api } from "@/lib/api";
 
 function countKeys(raw: string): number {
   return raw
@@ -70,9 +70,12 @@ export function AddKeyDialog({ token, onAdded }: { token: string | null; onAdded
         model_name: modelName.trim() || undefined,
         base_url: baseUrl.trim() || undefined,
       });
-      toast.success(
-        created.length > 1 ? `${created.length} API keys added (${created.map((k) => k.label).join(", ")})` : "API key added"
-      );
+      const refused = created.filter((k) => k.problem);
+      if (refused.length) {
+        toast.warning(`${refused.length} of ${created.length} added keys don't work. ${refused[0].problem}`, { duration: 12_000 });
+      } else {
+        toast.success(created.length > 1 ? `${created.length} API keys added` : "API key added");
+      }
       setOpen(false);
       setLabel("");
       setApiKey("");
@@ -80,7 +83,7 @@ export function AddKeyDialog({ token, onAdded }: { token: string | null; onAdded
       setBaseUrl("");
       onAdded();
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : "Failed to add key");
+      toast.error((err as Error).message || "The key could not be added.");
     } finally {
       setLoading(false);
     }
@@ -99,10 +102,8 @@ export function AddKeyDialog({ token, onAdded }: { token: string | null; onAdded
         <DialogHeader>
           <DialogTitle>Add an API key</DialogTitle>
           <DialogDescription>
-            Your key is encrypted at rest and only used for your own jobs. Adding extra Groq/Mistral
-            keys increases your throughput; adding Claude/OpenAI enables the higher-quality fallback
-            tier. Paste multiple keys separated by commas (or one per line) to add them all at once —
-            they&apos;ll be auto-labeled &quot;Label 1&quot;, &quot;Label 2&quot;, etc.
+            Keys are stored encrypted on this PC and only used for your own jobs. Each key is tried once when you add it,
+            so you see at once whether it works. You can paste several, one per line.
           </DialogDescription>
         </DialogHeader>
 
@@ -165,7 +166,7 @@ export function AddKeyDialog({ token, onAdded }: { token: string | null; onAdded
                 id="modelName"
                 value={modelName}
                 onChange={(e) => setModelName(e.target.value)}
-                placeholder={provider === "claude" ? "claude-3-5-sonnet-latest" : "gpt-4o-mini"}
+                placeholder={provider === "claude" ? "claude-haiku-5-5" : "gpt-4o-mini"}
               />
             </div>
           )}
@@ -188,7 +189,7 @@ export function AddKeyDialog({ token, onAdded }: { token: string | null; onAdded
             Cancel
           </Button>
           <Button onClick={handleSubmit} disabled={loading || !label.trim() || keyCount === 0}>
-            {loading ? "Adding..." : keyCount > 1 ? `Add ${keyCount} keys` : "Add key"}
+            {loading ? "Trying the keys..." : keyCount > 1 ? `Add ${keyCount} keys` : "Add key"}
           </Button>
         </DialogFooter>
       </DialogContent>

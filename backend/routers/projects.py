@@ -1,45 +1,58 @@
 from __future__ import annotations
 
-import csv
-import io
-from datetime import datetime
+import asyncio
+import json
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from redis.asyncio import Redis
 from sqlalchemy import delete, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.auth.jwt_verify import AuthenticatedUser, get_current_user
-from backend.core.csv_columns import resolve_columns
-from backend.core.url_reader import normalize_url
+from backend.core.csv_import import ColumnChoice, CsvProblem, read_companies
+from backend.core.job_engine import status_counts
+from backend.core.models import DESCRIPTION_MODE
 from backend.db.database import get_session
 from backend.db.models import CompanyInput, Job, Project
-from backend.storage.parquet_writer import clear_project_products
+from backend.dependencies import redis_dependency
+from backend.routers.jobs import project_guard
+from backend.storage.parquet_writer import clear_project_products, delete_project_files
+from backend.routers.utc_time import UtcTime
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
-MAX_ROWS = 1_000_000
+MAX_UPLOAD_BYTES = 500 * 1024 * 1024
 INSERT_CHUNK = 5_000
 
 
 class ProjectOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
     name: str
     description: str | None
     mode: str
     total_companies: int
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcTime
+    updated_at: UtcTime
     latest_job_status: str | None = None
-
-    class Config:
-        from_attributes = True
+    # Companies per status (pending/done/needs_source/failed); one project only.
+    counts: dict[str, int] | None = None
 
 
 class CreateProjectRequest(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=255)
     description: str | None = None
-    mode: str = "both"  # legacy field; every job now runs the full roles + products analysis
+    # "description" = Description Finder project (descriptions only). Every
+    # other value is a legacy name for the full roles + products analysis.
+    mode: Literal["classification", "generation", "both", "description"] = "both"
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _trim(cls, v):
+        return " ".join(v.split()) if isinstance(v, str) else v
 
 
 @router.get("", response_model=list[ProjectOut])
@@ -70,9 +83,6 @@ async def create_project(
     user: AuthenticatedUser = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ):
-    if body.mode not in ("classification", "generation", "both"):
-        raise HTTPException(400, "mode must be one of: classification, generation, both")
-
     project = Project(user_id=user.id, name=body.name, description=body.description, mode=body.mode)
     session.add(project)
     await session.commit()
@@ -87,7 +97,9 @@ async def get_project(
     session: AsyncSession = Depends(get_session),
 ):
     project = await _get_owned_project(session, project_id, user.id)
-    return ProjectOut.model_validate(project)
+    out = ProjectOut.model_validate(project)
+    out.counts = await status_counts(session, project_id)
+    return out
 
 
 @router.delete("/{project_id}")
@@ -95,128 +107,104 @@ async def delete_project(
     project_id: str,
     user: AuthenticatedUser = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
+    redis: Redis = Depends(redis_dependency),
 ):
     project = await _get_owned_project(session, project_id, user.id)
-    await session.execute(delete(Project).where(Project.id == project.id))
-    await session.commit()
+    async with project_guard(redis, session, project.id, "delete the project"):
+        await session.execute(delete(Project).where(Project.id == project.id))
+        await session.commit()
+        await asyncio.to_thread(delete_project_files, project_id)
     return {"status": "deleted"}
 
 
-class CsvValidationError(BaseModel):
-    row: int
-    message: str
+class ColumnsIn(BaseModel):
+    native_id: str
+    company_name: str
+    url: str | None = None
+    location: list[str] = []
 
 
 class UploadCsvResponse(BaseModel):
+    saved: bool  # False: only a preview, nothing was changed
+    columns: list[str]  # every column of the file
+    chosen: dict[str, str | list[str] | None]
     total_rows: int
-    with_website: int = 0
-    without_website: int = 0
+    with_website: int
+    with_email_website: int  # no website, but one can be tried from the e-mail
+    skipped: int
+    problems: list[dict]
+    duplicate_ids: int
+    unusable_websites: int
+    emails_removed: int
     preview: list[dict]
-    errors: list[CsvValidationError]
-    detected_columns: dict[str, str | None]
 
 
 @router.post("/{project_id}/upload-csv", response_model=UploadCsvResponse)
 async def upload_csv(
     project_id: str,
     file: UploadFile,
+    columns: str | None = Form(default=None),  # JSON of ColumnsIn; none = detect them
+    preview: bool = Form(default=False),
     user: AuthenticatedUser = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
+    redis: Redis = Depends(redis_dependency),
 ):
+    """With preview=true: only reports what would be imported, so the user can
+    check the columns first. Otherwise replaces the project's companies (and
+    its results, which belong to the old list)."""
     project = await _get_owned_project(session, project_id, user.id)
+    if file.size and file.size > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "The file is larger than 500 MB. Please split it.")
+    choice = None
+    if columns:
+        try:
+            choice = ColumnChoice(**ColumnsIn.model_validate(json.loads(columns)).model_dump())
+        except (ValueError, ValidationError):
+            raise HTTPException(400, "Please choose the Lead ID column and the company name column.") from None
 
     raw = await file.read()
     try:
-        text = raw.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        raise HTTPException(400, "CSV must be UTF-8 encoded")
+        result = await asyncio.to_thread(read_companies, raw, choice)
+    except CsvProblem as exc:
+        raise HTTPException(400, str(exc)) from None
+    del raw
 
-    reader = csv.DictReader(io.StringIO(text))
-    if not reader.fieldnames:
-        raise HTTPException(400, "CSV file is empty")
+    if not preview:
+        if not result.chosen.native_id or not result.chosen.company_name:
+            raise HTTPException(400, "Please choose the Lead ID column and the company name column.")
+        if not result.rows:
+            raise HTTPException(400, "No usable company was found in the file. Nothing was changed.")
+        async with project_guard(redis, session, project.id, "upload a new file"):
+            await session.execute(delete(CompanyInput).where(CompanyInput.project_id == project.id))
+            # Bulk INSERT in chunks: one ORM object per row would take minutes
+            # and gigabytes at 6 lakh rows.
+            for start in range(0, len(result.rows), INSERT_CHUNK):
+                chunk = result.rows[start : start + INSERT_CHUNK]
+                await session.execute(
+                    insert(CompanyInput),
+                    [{"project_id": project.id, "row_index": start + i, **row} for i, row in enumerate(chunk)],
+                )
+            project.total_companies = len(result.rows)
+            await session.commit()
+            # Only after the new list is safely stored.
+            await asyncio.to_thread(clear_project_products, project.id)
 
-    fieldnames = [f for f in reader.fieldnames if f is not None]
-    company_col, url_col, location_cols, id_col = resolve_columns(fieldnames)
-
-    if company_col is None:
-        raise HTTPException(
-            400,
-            "Could not find a company name column in your CSV. Found these columns: "
-            f"{', '.join(fieldnames)}. Rename one of them to something like 'Company Name', "
-            "'Company', or 'Business Name'.",
-        )
-    if id_col is None:
-        raise HTTPException(
-            400,
-            "Could not find a Lead ID / Native ID column in your CSV - every export needs it to "
-            f"match results back to your records. Found these columns: {', '.join(fieldnames)}. "
-            "Rename the id column to something like 'Lead ID' or 'Native ID'.",
-        )
-
-    detected_columns = {
-        "native_id": id_col,
-        "company_name": company_col,
-        "url": url_col,
-        "location": " + ".join(location_cols) if location_cols else None,
-    }
-
-    errors: list[CsvValidationError] = []
-    rows: list[dict] = []
-    for idx, raw_row in enumerate(reader):
-        company_name = (raw_row.get(company_col) or "").strip()
-        if not company_name:
-            errors.append(CsvValidationError(row=idx + 2, message="Missing company name"))
-            continue
-        native_id = (raw_row.get(id_col) or "").strip()
-        if not native_id:
-            errors.append(CsvValidationError(row=idx + 2, message=f"Missing {id_col}"))
-            continue
-
-        url_val = normalize_url(raw_row.get(url_col)) if url_col else None
-        location_val = ", ".join(
-            part for c in location_cols if (part := (raw_row.get(c) or "").strip())
-        )
-
-        rows.append(
-            {
-                "native_id": native_id[:255],
-                "company_name": company_name[:255],
-                "location": (location_val or None) and location_val[:255],
-                "url": url_val and url_val[:500],
-            }
-        )
-        if len(rows) > MAX_ROWS:
-            raise HTTPException(400, f"CSV exceeds the maximum of {MAX_ROWS:,} rows")
-
-    # Replace existing companies for this project with the new upload. New
-    # CompanyInput rows get brand new auto-generated IDs, so any Parquet
-    # product data already written for the OLD company_id values becomes
-    # permanently unreachable garbage that would otherwise silently inflate
-    # every future stats/export query for this project - clear it now.
-    await session.execute(delete(CompanyInput).where(CompanyInput.project_id == project.id))
-    clear_project_products(project.id)
-
-    # Bulk INSERT in chunks: adding 6 lakh ORM objects one by one to a single
-    # session takes minutes and gigabytes of memory; executemany batches are
-    # orders of magnitude faster and keep memory flat.
-    for start in range(0, len(rows), INSERT_CHUNK):
-        chunk = rows[start : start + INSERT_CHUNK]
-        await session.execute(
-            insert(CompanyInput),
-            [{"project_id": project.id, "row_index": start + i, **row} for i, row in enumerate(chunk)],
-        )
-
-    project.total_companies = len(rows)
-    await session.commit()
-
-    with_website = sum(1 for r in rows if r["url"])
     return UploadCsvResponse(
-        total_rows=len(rows),
-        with_website=with_website,
-        without_website=len(rows) - with_website,
-        preview=rows[:5],
-        errors=errors[:20],
-        detected_columns=detected_columns,
+        saved=not preview,
+        columns=result.columns,
+        chosen={
+            "native_id": result.chosen.native_id, "company_name": result.chosen.company_name,
+            "url": result.chosen.url, "location": result.chosen.location,
+        },
+        total_rows=len(result.rows),
+        with_website=sum(1 for r in result.rows if r["url"]),
+        with_email_website=sum(1 for r in result.rows if not r["url"] and r["alt_url"]),
+        skipped=result.skipped,
+        problems=result.problems,
+        duplicate_ids=result.duplicate_ids,
+        unusable_websites=result.unusable_websites,
+        emails_removed=result.emails_removed,
+        preview=result.rows[:5],
     )
 
 

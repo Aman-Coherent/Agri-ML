@@ -1,139 +1,101 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import { toast } from "sonner";
 
 import { api } from "@/lib/api";
-import { useJobStore } from "@/store/jobStore";
+import { useJobStore, type JobProgress } from "@/store/jobStore";
 
-interface SSEPayload {
-  event: string;
-  job_id: string;
-  data: Record<string, unknown>;
-  seq: number;
-}
-
-const RECONNECT_DELAY_MS = 2000;
-const LAST_EVENT_STORAGE_PREFIX = "sse_last_seq_";
-const INVALIDATE_DEBOUNCE_MS = 1000;
+const RECONNECT_DELAY_MS = 3000;
+// A big job finishes many companies per second; the table and the totals
+// don't need to be fetched again for each of them.
+const REFRESH_EVERY_MS = 10_000;
 
 /**
- * Subscribes to a job's live SSE stream. Reconnects automatically using
- * Last-Event-ID (persisted in sessionStorage) so a page refresh or brief
- * network drop never loses progress events — the backend replays
- * everything missed since the last seen sequence number.
+ * Follows one running job live. Reconnects by itself after a network drop or
+ * a restart of the app, and catches up on what it missed.
  */
-export function useSSEJob(jobId: string | null, token: string | null) {
+export function useSSEJob(jobId: string | null, projectId: string, token: string | null) {
   const queryClient = useQueryClient();
-  const { setStatus, setProgress, pushLog } = useJobStore();
-  const esRef = useRef<EventSource | null>(null);
-  const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const invalidateTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const setProgress = useJobStore((s) => s.setProgress);
 
   useEffect(() => {
     if (!jobId || !token) return;
 
-    let cancelled = false;
+    let closed = false;
+    let source: EventSource | null = null;
+    let reconnect: ReturnType<typeof setTimeout> | undefined;
+    let refresh: ReturnType<typeof setTimeout> | undefined;
+    let lastSeq: number | null = null;
 
-    // Coalesces bursts of per-company SSE events (up to `concurrency`/sec at
-    // 200K-company scale) into at most one company-table refetch per second,
-    // instead of triggering a network request per event.
-    const scheduleCompaniesInvalidate = () => {
-      if (invalidateTimer.current) return;
-      invalidateTimer.current = setTimeout(() => {
-        invalidateTimer.current = null;
-        queryClient.invalidateQueries({ queryKey: ["companies"] });
-      }, INVALIDATE_DEBOUNCE_MS);
+    const refreshAll = () => {
+      for (const key of ["companies", "stats", "jobs"]) {
+        queryClient.invalidateQueries({ queryKey: [key, projectId] });
+      }
+    };
+    const refreshSoon = () => {
+      refresh ??= setTimeout(() => {
+        refresh = undefined;
+        refreshAll();
+      }, REFRESH_EVERY_MS);
     };
 
-    const connect = () => {
-      if (cancelled) return;
+    const handle = (raw: MessageEvent) => {
+      let event: string;
+      let data: Record<string, unknown>;
+      try {
+        const payload = JSON.parse(raw.data);
+        ({ event, data } = payload);
+        lastSeq = payload.seq ?? lastSeq;
+      } catch {
+        return;
+      }
+      if (event === "progress") {
+        setProgress(jobId, data as unknown as JobProgress);
+      } else if (event === "company_done" || event === "company_failed") {
+        refreshSoon();
+      } else if (event === "status_change") {
+        refreshAll();
+      } else if (event === "complete") {
+        refreshAll();
+        queryClient.invalidateQueries({ queryKey: ["projects"] });
+        toast.success("The run is finished.");
+      } else if (event === "error") {
+        refreshAll();
+        toast.error((data.error as string) || "The run stopped because of an error.", { duration: 15_000 });
+      }
+    };
 
-      const lastSeq = sessionStorage.getItem(`${LAST_EVENT_STORAGE_PREFIX}${jobId}`);
-      const url = api.streamUrl(jobId, token) + (lastSeq ? `&last_event_id=${lastSeq}` : "");
-
-      const es = new EventSource(url, { withCredentials: false });
-      esRef.current = es;
-
-      const handleMessage = (raw: MessageEvent) => {
-        try {
-          const payload: SSEPayload = JSON.parse(raw.data);
-          sessionStorage.setItem(`${LAST_EVENT_STORAGE_PREFIX}${jobId}`, String(payload.seq));
-
-          switch (payload.event) {
-            case "progress": {
-              const { done, failed, total, percent } = payload.data as {
-                done: number;
-                failed: number;
-                total: number;
-                percent: number;
-              };
-              setProgress(jobId, { done, failed, total, percent });
-              break;
-            }
-            case "status_change": {
-              const status = payload.data.status as string;
-              setStatus(jobId, status);
-              queryClient.invalidateQueries({ queryKey: ["job", jobId] });
-              break;
-            }
-            case "company_done": {
-              const name = payload.data.company_name as string;
-              const source = payload.data.url_source as string;
-              pushLog(jobId, `Done: ${name} (${source})`);
-              scheduleCompaniesInvalidate();
-              break;
-            }
-            case "company_failed": {
-              const name = payload.data.company_name as string;
-              const error = payload.data.error as string;
-              pushLog(jobId, `Failed: ${name} — ${error}`);
-              scheduleCompaniesInvalidate();
-              break;
-            }
-            case "complete": {
-              setStatus(jobId, "COMPLETED");
-              toast.success("Job completed successfully");
-              queryClient.invalidateQueries({ queryKey: ["job", jobId] });
-              queryClient.invalidateQueries({ queryKey: ["jobs"] });
-              queryClient.invalidateQueries({ queryKey: ["companies"] });
-              queryClient.invalidateQueries({ queryKey: ["stats"] });
-              break;
-            }
-            case "error": {
-              toast.error((payload.data.message as string) || "Job encountered an error");
-              break;
-            }
-          }
-        } catch {
-          // ignore malformed events
+    const connect = async () => {
+      try {
+        const url = await api.streamUrl(token, jobId);
+        if (closed) return;
+        source = new EventSource(lastSeq === null ? url : `${url}&last_event_id=${lastSeq}`);
+        for (const name of ["progress", "status_change", "company_done", "company_failed", "complete"]) {
+          source.addEventListener(name, handle);
         }
-      };
-
-      es.addEventListener("progress", handleMessage);
-      es.addEventListener("status_change", handleMessage);
-      es.addEventListener("company_done", handleMessage);
-      es.addEventListener("company_failed", handleMessage);
-      es.addEventListener("complete", handleMessage);
-      es.addEventListener("error", handleMessage);
-      es.onmessage = handleMessage;
-
-      es.onerror = () => {
-        es.close();
-        if (!cancelled) {
-          reconnectTimer.current = setTimeout(connect, RECONNECT_DELAY_MS);
-        }
-      };
+        // "error" is both our own event (with data) and the browser's
+        // "connection lost" (without).
+        source.addEventListener("error", (e) => {
+          if ((e as MessageEvent).data) return handle(e as MessageEvent);
+          source?.close();
+          retry();
+        });
+      } catch {
+        retry();
+      }
+    };
+    const retry = () => {
+      if (!closed) reconnect = setTimeout(connect, RECONNECT_DELAY_MS);
     };
 
     connect();
-
     return () => {
-      cancelled = true;
-      esRef.current?.close();
-      if (reconnectTimer.current) clearTimeout(reconnectTimer.current);
-      if (invalidateTimer.current) clearTimeout(invalidateTimer.current);
+      closed = true;
+      source?.close();
+      clearTimeout(reconnect);
+      clearTimeout(refresh);
     };
-  }, [jobId, token, queryClient, setStatus, setProgress, pushLog]);
+  }, [jobId, projectId, token, queryClient, setProgress]);
 }

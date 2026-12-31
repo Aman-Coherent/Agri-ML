@@ -3,44 +3,21 @@ import { create } from "zustand";
 export interface JobProgress {
   done: number;
   failed: number;
+  needs_source: number;
   total: number;
-  percent: number;
-}
-
-export interface CircuitStatus {
-  state: "CLOSED" | "OPEN" | "HALF_OPEN";
 }
 
 interface JobState {
-  status: Record<string, string>; // jobId -> status
-  progress: Record<string, JobProgress>;
-  logs: Record<string, string[]>; // jobId -> recent log lines
-  setStatus: (jobId: string, status: string) => void;
+  progress: Record<string, JobProgress>; // jobId -> live numbers
   setProgress: (jobId: string, progress: JobProgress) => void;
-  pushLog: (jobId: string, line: string) => void;
-  reset: (jobId: string) => void;
 }
 
+/**
+ * Only the fast-moving numbers of a running job. Its status, message and
+ * everything else come from the server (the ["jobs"] query), so the screen
+ * can never disagree with what is stored.
+ */
 export const useJobStore = create<JobState>((set) => ({
-  status: {},
   progress: {},
-  logs: {},
-  setStatus: (jobId, status) =>
-    set((state) => ({ status: { ...state.status, [jobId]: status } })),
-  setProgress: (jobId, progress) =>
-    set((state) => ({ progress: { ...state.progress, [jobId]: progress } })),
-  pushLog: (jobId, line) =>
-    set((state) => ({
-      logs: { ...state.logs, [jobId]: [...(state.logs[jobId] || []).slice(-199), line] },
-    })),
-  reset: (jobId) =>
-    set((state) => {
-      const status = { ...state.status };
-      const progress = { ...state.progress };
-      const logs = { ...state.logs };
-      delete status[jobId];
-      delete progress[jobId];
-      delete logs[jobId];
-      return { status, progress, logs };
-    }),
+  setProgress: (jobId, progress) => set((state) => ({ progress: { ...state.progress, [jobId]: progress } })),
 }));

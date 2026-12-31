@@ -79,7 +79,10 @@ const specs = [
     name: "frontend",
     color: "32",
     cmd: process.execPath,
-    args: [nextBin, "dev", "--port", "3001"],
+    // This PC only. Without --hostname, Next answers everyone on the same
+    // Wi-Fi/office network. To share the app on purpose, set AGRI_WEB_HOST
+    // (e.g. 0.0.0.0) - the backend then has to be opened as well.
+    args: [nextBin, "dev", "--port", "3001", "--hostname", process.env.AGRI_WEB_HOST || "127.0.0.1"],
     cwd: frontendDir,
   },
 ];

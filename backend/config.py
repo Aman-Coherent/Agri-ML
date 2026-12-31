@@ -4,6 +4,7 @@ repository root (one level above `backend/`).
 """
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -12,9 +13,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 ENV_FILE = ROOT_DIR / "env"
-DATA_DIR = Path(__file__).resolve().parent / "data"
+# AGRI_DATA_DIR: lets tests run on their own folder instead of the real data.
+DATA_DIR = Path(os.environ.get("AGRI_DATA_DIR") or Path(__file__).resolve().parent / "data")
 DATA_DIR.mkdir(parents=True, exist_ok=True)
-(DATA_DIR / "checkpoints").mkdir(parents=True, exist_ok=True)
 (DATA_DIR / "projects").mkdir(parents=True, exist_ok=True)
 
 

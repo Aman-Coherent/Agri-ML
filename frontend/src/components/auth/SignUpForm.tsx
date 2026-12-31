@@ -26,7 +26,7 @@ export function SignUpForm() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name, email, password }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         toast.error(data.error || "Could not create account");
         return;
@@ -49,7 +49,7 @@ export function SignUpForm() {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Create an account</h1>
         <p className="text-sm text-muted-foreground mt-1">
-          Start classifying companies and generating product catalogs.
+          For this app on this PC.
         </p>
       </div>
 

@@ -12,8 +12,9 @@ foreign key.
 from __future__ import annotations
 
 import jwt
-from fastapi import Depends, HTTPException, Query, status
+from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config import get_settings
@@ -36,22 +37,18 @@ class AuthenticatedUser:
 
 async def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
-    token_qs: str | None = Query(default=None, alias="token"),
     session: AsyncSession = Depends(get_session),
 ) -> AuthenticatedUser:
-    """
-    Accepts the JWT either as `Authorization: Bearer <token>` (normal REST
-    calls) or as a `?token=` query parameter (needed for the SSE stream
-    endpoint, since the native browser EventSource API cannot set custom
-    headers).
-    """
+    """The login token is only accepted in the Authorization header, never in
+    a link (links end up in logs and browser history). Downloads and the live
+    stream use auth/tickets.py instead."""
     settings = get_settings()
     if not settings.NEXTAUTH_SECRET:
         raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Server auth secret not configured")
 
-    raw_token = credentials.credentials if credentials else token_qs
+    raw_token = credentials.credentials if credentials else None
     if not raw_token:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Missing Authorization header or token")
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Please sign in")
 
     try:
         payload = _decode(raw_token, settings)
@@ -68,8 +65,18 @@ async def get_current_user(
 
     user = await session.get(User, user_id)
     if user is None:
-        user = User(id=user_id, email=email, name=name)
-        session.add(user)
-        await session.commit()
+        session.add(User(id=user_id, email=email, name=name))
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            # Two first requests at the same moment: the other one created it.
+            if await session.get(User, user_id) is None:
+                # The sign-in database was recreated: same e-mail, new id. The
+                # projects belong to the old id, so this must not be silent.
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    "This e-mail already belongs to another account in the results database.",
+                ) from None
 
     return AuthenticatedUser(id=user_id, email=email, name=name)

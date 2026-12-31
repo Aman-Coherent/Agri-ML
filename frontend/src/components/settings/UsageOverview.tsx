@@ -34,7 +34,7 @@ export function UsageOverview({ summary, isLoading }: { summary: ProviderUsageSu
             <CardHeader className="pb-2">
               <CardTitle className="text-base">{PROVIDER_LABELS[s.provider] ?? s.provider}</CardTitle>
               <CardDescription>
-                {s.key_count} key{s.key_count === 1 ? "" : "s"} in rotation, each fanned out across every free model
+                {s.key_count} key{s.key_count === 1 ? "" : "s"}
               </CardDescription>
             </CardHeader>
             <CardContent className="grid grid-cols-2 gap-4 text-sm">
@@ -56,12 +56,10 @@ export function UsageOverview({ summary, isLoading }: { summary: ProviderUsageSu
       </div>
       <Alert>
         <Info className="size-4" />
-        <AlertTitle>Limits are per model, per key, not shared</AlertTitle>
+        <AlertTitle>How the free quota works</AlertTitle>
         <AlertDescription>
-          Groq and Mistral both rate-limit per model. Each key below is automatically fanned out across
-          several free models, so &quot;remaining today&quot; in the table is per-model, not one shared
-          number for the whole key. If two of your keys were generated from the same underlying
-          account, they share the same organization-level quota.
+          Every account has a daily amount of free use per AI model. Several keys from the same account share one
+          amount. When it is used up, a running job waits and continues by itself.
         </AlertDescription>
       </Alert>
     </div>

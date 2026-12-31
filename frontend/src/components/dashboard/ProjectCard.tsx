@@ -7,12 +7,16 @@ import Link from "next/link";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
-import type { Project } from "@/lib/api";
+import { DESCRIPTION_MODE, type Project } from "@/lib/api";
 
-const MODE_LABELS: Record<string, string> = {
-  classification: "Classification only",
-  generation: "Product generation only",
-  both: "Classification + Generation",
+const STATUS_TEXT: Record<string, string> = {
+  PENDING: "Waiting to start",
+  QUEUED: "Waiting to start",
+  RUNNING: "Running",
+  PAUSED: "Paused",
+  COMPLETED: "Finished",
+  FAILED: "Error",
+  CANCELLED: "Stopped",
 };
 
 const STATUS_STYLES: Record<string, string> = {
@@ -29,7 +33,7 @@ export function ProjectCard({
   onDelete,
 }: {
   project: Project;
-  onDelete: (id: string) => void;
+  onDelete: () => void;
 }) {
   const status = project.latest_job_status;
 
@@ -38,11 +42,11 @@ export function ProjectCard({
       <CardHeader className="flex flex-row items-start justify-between gap-2 space-y-0">
         <div className="min-w-0">
           <CardTitle className="truncate text-base">{project.name}</CardTitle>
-          <p className="mt-1 text-xs text-muted-foreground">{MODE_LABELS[project.mode] ?? project.mode}</p>
+          <p className="mt-1 text-xs text-muted-foreground">{project.mode === DESCRIPTION_MODE ? "Descriptions" : "Roles and products"}</p>
         </div>
         {status && (
           <Badge variant="outline" className={STATUS_STYLES[status] ?? ""}>
-            {status}
+            {STATUS_TEXT[status] ?? status}
           </Badge>
         )}
       </CardHeader>
@@ -63,9 +67,9 @@ export function ProjectCard({
           <Button
             variant="ghost"
             size="icon"
-            className="size-8 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 hover:text-destructive"
-            onClick={() => onDelete(project.id)}
-            aria-label="Delete project"
+            className="size-8 text-muted-foreground hover:text-destructive"
+            onClick={onDelete}
+            aria-label={`Delete project ${project.name}`}
           >
             <Trash2 className="size-4" />
           </Button>

@@ -1,18 +1,25 @@
 """
-All Pydantic schemas shared across the pipeline: URL reading results, the
-agriculture analysis the LLM returns (entity/role classification against
-backend/taxonomy + a 10-50 item product/service catalog, in ONE call), and
-the resolved per-company result that gets stored and exported.
+All Pydantic schemas shared across the pipeline: URL reading results, the two
+answers the LLM gives per company (the facts its source states, then the
+roles those facts show), and the resolved result that is stored and exported.
+
+Two rules are enforced here in code, not just asked for in the prompt:
+  - roles and entities can only come from the user's list (backend/taxonomy);
+  - a product, service or activity is only kept when core/evidence.py finds it
+    in the source text, and a role only when such a fact supports it.
 """
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from enum import Enum
 from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema  # filled in by code: never shown to the AI
 
-from backend.core.taxonomy import get_taxonomy
+from backend.core.evidence import SourceIndex, key_stems, says_nothing
+from backend.core.taxonomy import Role, Taxonomy, get_taxonomy
 
 
 # ─────────────────────────── URL reading ───────────────────────────
@@ -20,92 +27,106 @@ from backend.core.taxonomy import get_taxonomy
 class UrlReadSource(str, Enum):
     DIRECT_FETCH = "direct_fetch"  # our own homepage(+product pages) fetch - the fast, free default
     JINA_READER = "jina_reader"
-    COMPOUND_BETA = "compound_beta"  # now Groq browser_search on the URL; value kept for stored rows
-    WEB_SEARCH = "web_search"  # no URL given: Groq browser_search on name + location
-    NAME_LOCATION = "name_location"
+    COMPOUND_BETA = "compound_beta"  # Groq browser_search on the URL: an AI's report, not the page itself
+    WEB_SEARCH = "web_search"  # Groq browser_search on name + location: an AI's report
+    NAME_LOCATION = "name_location"  # nothing could be read
     NONE = "none"
 
 
+# Sources whose text is the company's own page (the rest is an AI's report).
+WEBSITE_SOURCES = (UrlReadSource.DIRECT_FETCH, UrlReadSource.JINA_READER)
+
+
+class SourcePage(BaseModel):
+    url: str | None = None
+    text: str
+
+
 class UrlReadResult(BaseModel):
-    markdown: str = ""
+    pages: list[SourcePage] = Field(default_factory=list)
     source: UrlReadSource = UrlReadSource.NONE
     success: bool = False
     token_estimate: int = 0
     error: str | None = None
     from_cache: bool = False
+    # Is the company's name on the site (or in its address)? None = can't tell.
+    name_on_site: bool | None = None
+    # The free web search was busy: look again later instead of giving up.
+    search_busy: bool = False
+
+    @property
+    def markdown(self) -> str:
+        if len(self.pages) <= 1:
+            return self.pages[0].text if self.pages else ""
+        return "\n\n".join(f"[PAGE {p.url or n}]\n{p.text}" for n, p in enumerate(self.pages, start=1))
+
+    @property
+    def url(self) -> str | None:
+        """Where the text came from (the page itself, after redirects)."""
+        return next((p.url for p in self.pages if p.url), None)
+
+    def index(self) -> SourceIndex:
+        return SourceIndex([(p.url, p.text) for p in self.pages])
+
+    def shortened(self, share: float) -> "UrlReadResult":
+        """Every page cut to its first `share` (for a model that can't take all)."""
+        if share >= 1:
+            return self
+        return self.model_copy(
+            update={"pages": [SourcePage(url=p.url, text=p.text[: int(len(p.text) * share)]) for p in self.pages]}
+        )
 
 
-# ─────────────────────── Agriculture analysis (LLM output) ───────────────────────
+# ─────────────────────── Question 1: the facts ───────────────────────
 #
-# What the LLM returns. Roles from the taxonomy are referenced by numeric id
-# (never by name), roles the taxonomy doesn't cover go in `new_roles` with a
-# short key ("N1", "N2", ...), and every product points at one of those via
-# `role`. AgriAnalysis's validator enforces all of that - a failure raises,
-# which makes structured_output.generate_structured send the exact error back
-# to the model for a corrected answer.
+# There is no minimum number of products: fewer, true ones are the goal.
 
-MIN_PRODUCTS = 10
 MAX_PRODUCTS = 50
+MAX_ACTIVITIES = 8
+MAX_NAME_CHARS = 100
 
-# Models sometimes copy the legend's code into a new role name, e.g.
-# "Rural Finance Provider (SP)", or hedge with "(hypothetical)".
-_ROLE_NAME_NOISE_RE = re.compile(
-    r"\s*\((?:M|3PM|EI|D|R|B|F|SP|G|EI\+D|new|hypothetical|inferred|proposed)\)", re.I
-)
 # Placeholder product names weaker models emit instead of real ones,
 # e.g. "Herbicide XYZ", "Insecticide ABC", "Product 1", "Brand X".
 _PLACEHOLDER_RE = re.compile(
     r"\b(?:XYZ|ABC|DEF|PQR|Lorem|Ipsum|TBD|N/?A)\b|\b(?:product|brand|item|model|variety)\s+(?:[A-Z]|\d{1,2})$",
     re.I,
 )
-# Words too generic to identify a company ("Agro", "Industries", ...) - the
-# rest of the name is compared against a "new entity" to catch the model
-# naming the entity after the company itself.
-_GENERIC_NAME_WORDS = {
-    "the", "and", "of", "co", "company", "ltd", "limited", "pvt", "private", "inc", "llc", "llp",
-    "plc", "corp", "corporation", "group", "india", "international", "industries", "industry",
-    "agro", "agri", "agriculture", "agricultural", "farm", "farms", "seeds", "seed", "fertilizers",
-    "fertiliser", "fertilizer", "chemicals", "enterprises", "traders", "trading", "agencies",
-    "solutions", "services", "products", "global", "sciences", "lifesciences", "foods", "food",
-    "gmbh", "srl", "spa", "sarl", "ltda", "kgaa", "imp", "exp", "export", "import", "exports", "imports",
-}
+# "Herbicides (e.g. glyphosate)" / "Tools, such as spades" -> the part before.
+_EXAMPLES_RE = re.compile(r"\s*[(,;:-]*\s*\b(?:e\.?\s?g\.?|i\.?\s?e\.?|such as|including|etc\.?)(?=[\s,:)]|$).*$", re.I)
+_SERVICE_RE = re.compile(
+    r"\b(?:services?|repairs?|servicing|consult(?:ing|ancy|ation)|installations?|hire|rentals?|training|"
+    r"maintenance|testing|delivery|advice|advisory|courses?|insurance|loans?)$",
+    re.I,
+)
 
 
-def _name_tokens(name: str) -> set[str]:
-    return {t for t in re.findall(r"[a-z0-9]+", name.lower()) if len(t) > 2 and t not in _GENERIC_NAME_WORDS}
+def clean_product_name(name: str) -> str:
+    name = _EXAMPLES_RE.sub("", " ".join(name.split()))
+    return name.strip(" ,;:-–—.*")
 
 
-class RoleMatch(BaseModel):
-    role_id: int = Field(description="Id of a role from the ROLE LIST.")
-    business_types: list[str] = Field(
-        default_factory=list,
-        description="Only the business type option(s) that actually apply, from that role's code (e.g. ['Importer']).",
-    )
-    evidence: str = Field(default="", description="Short evidence for this role, max ~15 words.")
+class Activity(BaseModel):
+    what: str = Field(description="What the company itself does, in English, max 10 words, e.g. 'makes cattle feed', 'runs cold stores', 'exports fresh onions'.")
+    quote: str = Field(description="Exact words copied from the source (original language, max 12 words) that say so.")
+    proof_text: SkipJsonSchema[str] = ""
 
-    @field_validator("role_id", mode="before")
+    @field_validator("what", "quote", mode="before")
     @classmethod
-    def _plain_id(cls, v):
-        # "R12" / "12" / 12 -> 12
-        if isinstance(v, str):
-            v = v.strip().lstrip("Rr#")
-        return v
-
-
-class NewRole(BaseModel):
-    key: str = Field(description="Short key 'N1', 'N2', ... that products use to reference this role.")
-    group: str = Field(description="A listed GROUP name, or a new group name only if none fits.")
-    entity: str = Field(description="A listed entity name if the role fits under one, otherwise a new entity name.")
-    role: str = Field(description="New role name in the same style as the ROLE LIST.")
-    business_types: list[str] = Field(default_factory=list, description="Applicable business type option(s).")
-    reason: str = Field(default="", description="Why no listed role fits, max ~20 words.")
+    def _as_str(cls, v):
+        return "" if v is None else str(v).strip()
 
 
 class ProductItem(BaseModel):
-    name: str = Field(description="Specific product or service name, in English.")
-    kind: Literal["product", "service"]
-    role: str = Field(description="role_id (as a string, e.g. '12') or a new role key (e.g. 'N1') it belongs to.")
-    seen: bool = Field(description="True only if this exact product/service is named in the provided source text.")
+    name: str = Field(description="Product or service name. ALWAYS in English, also when the source is not.")
+    kind: Literal["product", "service"] = "product"
+    quote: str = Field(
+        default="",
+        description="Exact words copied from the source (original language, max 8 words). "
+        "'' when `name` is already word for word in the source.",
+    )
+    proof_text: SkipJsonSchema[str] = ""
+    proof_url: SkipJsonSchema[str | None] = None
+    foreign: SkipJsonSchema[bool] = False  # name copied from a non-English page
 
     @field_validator("kind", mode="before")
     @classmethod
@@ -113,227 +134,254 @@ class ProductItem(BaseModel):
         # "Product", "SERVICE", "services", "solution" ... -> product | service
         return "service" if "serv" in str(v).lower() else "product"
 
-    @field_validator("role", mode="before")
+    @field_validator("quote", mode="before")
     @classmethod
-    def _role_as_str(cls, v):
-        return str(v).strip()
+    def _as_str(cls, v):
+        return "" if v is None else str(v).strip()
 
 
-class AgriAnalysis(BaseModel):
-    """Field order matters: `reasoning` comes first so the model commits to
-    its analysis before choosing roles (chain-of-thought ordering)."""
-
-    reasoning: str = Field(description="Brief step-by-step analysis: what the company does, evidence, which roles fit.")
-    description: str = Field(description="2-3 sentence plain description of what the company does.")
-    is_agriculture: bool = Field(description="True if the company's business is related to agriculture.")
-    confidence: float = Field(ge=0.0, le=1.0, description="Confidence in the roles chosen, 0 to 1.")
-    roles: list[RoleMatch] = Field(default_factory=list)
-    new_roles: list[NewRole] = Field(default_factory=list)
+class CompanyFacts(BaseModel):
+    source_is_company: bool = Field(
+        default=True,
+        description="false if the source text is not really about this company (see SOURCE OF TRUTH), else true.",
+    )
+    description: str = Field(default="", description="Company description, following the DESCRIPTION rules.")
+    activities: list[Activity] = Field(default_factory=list)
     products: list[ProductItem] = Field(default_factory=list)
+    # Products the AI gave that could not be found in the source (for logs/tests).
+    dropped: SkipJsonSchema[list[str]] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
-    def _join_text_lists(cls, data):
-        # Smaller models sometimes return reasoning/description as a list of
-        # sentences - harmless, so join instead of burning a retry on it.
-        if isinstance(data, dict):
-            for key in ("reasoning", "description"):
-                if isinstance(data.get(key), list):
-                    data[key] = " ".join(str(x) for x in data[key])
+    def _tolerate_small_mistakes(cls, data):
+        """Harmless shape mistakes of smaller models, fixed instead of
+        burning a retry: text given as a list of sentences, a product given
+        as plain text, one malformed item in a list."""
+        if not isinstance(data, dict):
+            return data
+        if isinstance(data.get("description"), list):
+            data["description"] = " ".join(str(x) for x in data["description"])
+        elif data.get("description") is None:
+            data["description"] = ""
+        data["products"] = [
+            {"name": p} if isinstance(p, str) else p
+            for p in data.get("products") or []
+            if isinstance(p, str) or (isinstance(p, dict) and p.get("name"))
+        ]
+        data["activities"] = [
+            {"what": x.get("what"), "quote": x.get("quote")}
+            for x in data.get("activities") or []
+            if isinstance(x, dict) and x.get("what")
+        ]
+        data.pop("dropped", None)
         return data
 
     @model_validator(mode="after")
-    def _check_against_taxonomy(self, info: ValidationInfo) -> "AgriAnalysis":
-        """Every corrective retry costs a whole extra call (the full prompt
-        plus the bad answer, re-sent), so:
+    def _keep_only_what_is_proven(self, info: ValidationInfo) -> "CompanyFacts":
+        """Validation context: {"source": SourceIndex, "final_attempt": bool}.
 
-        - Mechanical mistakes are REPAIRED silently: unknown role ids,
-          products pointing at a role the company wasn't given, roles with
-          no product behind them, placeholder product names, a "new entity"
-          that is just the company's own name.
-        - Judgment problems are SOFT errors (missing business type, fewer
-          than MIN_PRODUCTS products): they trigger a retry, but on the
-          final attempt (context {"final_attempt": True}) the answer is kept
-          as-is rather than throwing the whole company away.
-        - Only an answer with no usable role or no product at all is a HARD
-          error that can fail the company.
-
-        Validation context (optional): {"company_name": str, "final_attempt": bool}.
-        """
-        tax = get_taxonomy()
+        Everything that can't be proven is dropped silently - a retry costs a
+        whole extra call. The one thing worth a retry: the AI listed several
+        products and NOT ONE is in the source (it answered from imagination)."""
         context = info.context or {}
-        final_attempt = bool(context.get("final_attempt"))
-        company_tokens = _name_tokens(context.get("company_name") or "")
-        by_id = tax.by_id
-        soft: list[str] = []
-        hard: list[str] = []
+        source: SourceIndex | None = context.get("source")
+        if source is None or not self.source_is_company:
+            self.activities, self.products = [], []
+            return self
 
-        # Listed roles: ids must exist; keep only allowed business-type options.
-        merged: dict[int, RoleMatch] = {}
-        for rm in self.roles:
-            role = by_id.get(rm.role_id)
-            if role is None:
-                continue
-            allowed = {o.lower(): o for o in role.business_types_allowed}
-            chosen = list(dict.fromkeys(
-                allowed[b.strip().lower()] for b in rm.business_types if b.strip().lower() in allowed
-            ))
-            if not chosen and len(role.business_types_allowed) == 1:
-                chosen = list(role.business_types_allowed)
-            if not chosen:
-                # "Seed Distributor" can only be a Distributor - when exactly
-                # one allowed option appears in the role's own name, that's
-                # the answer; only genuinely ambiguous names ("Fertilizer
-                # Distributor / Wholesaler") need the model's judgment.
-                in_name = [o for o in role.business_types_allowed if re.search(rf"\b{re.escape(o)}\b", role.name, re.I)]
-                if len(in_name) == 1:
-                    chosen = in_name
-            if not chosen and role.business_types_allowed:
-                soft.append(
-                    f"role_id {role.id} needs business_types: the option(s) that actually apply, "
-                    f"from {list(role.business_types_allowed)}"
-                )
-            elif len(role.business_types_allowed) >= 3 and len(chosen) == len(role.business_types_allowed):
-                soft.append(
-                    f"role_id {role.id}: do not list every option {list(role.business_types_allowed)} - "
-                    "write only the one(s) this company actually is (usually one)"
-                )
-            if role.id in merged:
-                prev = merged[role.id]
-                chosen = list(dict.fromkeys([*prev.business_types, *chosen]))
-            merged[role.id] = RoleMatch(role_id=role.id, business_types=chosen, evidence=rm.evidence)
-        self.roles = list(merged.values())
-
-        # New roles: a "new" role that is really a listed one is folded back
-        # into `roles`.
-        all_options = {o.lower(): o for r in tax.roles for o in r.business_types_allowed}
-        kept_new: list[NewRole] = []
-        aliases: dict[str, str] = {}
-        for nr in self.new_roles:
-            nr.role = _ROLE_NAME_NOISE_RE.sub("", nr.role).strip()
-            nr.entity = _ROLE_NAME_NOISE_RE.sub("", nr.entity).strip()
-            # Same role name (under any entity - role names are specific
-            # enough), or an "entity" that is actually a listed role's name
-            # (e.g. entity "Development Finance Institution" = role 235).
-            listed = next(
-                (r for r in tax.roles if r.name.lower() in (nr.role.lower(), nr.entity.lower())),
-                None,
-            )
-            if listed is not None:
-                aliases[nr.key] = str(listed.id)
-                if listed.id not in merged:
-                    allowed = {o.lower(): o for o in listed.business_types_allowed}
-                    chosen = [allowed[b.strip().lower()] for b in nr.business_types if b.strip().lower() in allowed]
-                    if not chosen and len(listed.business_types_allowed) == 1:
-                        chosen = list(listed.business_types_allowed)
-                    merged[listed.id] = RoleMatch(role_id=listed.id, business_types=chosen, evidence=nr.reason)
-                    self.roles.append(merged[listed.id])
-                continue
-            nr.business_types = [all_options[b.strip().lower()] for b in nr.business_types if b.strip().lower() in all_options]
-            entity = tax.canonical_entity(nr.entity)
-            if entity is not None:
-                nr.entity = entity
-                nr.group = tax.group_of_entity(entity) or nr.group
-            else:
-                nr.group = tax.canonical_group(nr.group) or nr.group.strip()
-                # An entity carrying ALL of the company's distinctive name
-                # words ("Tata Steel" for Tata Steel, "Rasi Hybrid Seeds" for
-                # Rasi Seeds) is the company, not a sector - fall back to the
-                # role name. Merely sharing a word ("Steel manufacturing",
-                # "Information Technology") is fine.
-                if company_tokens and company_tokens <= _name_tokens(nr.entity):
-                    nr.entity = nr.role
-            kept_new.append(nr)
-        self.new_roles = kept_new
-
-        # Products: every one must point at a role this company has.
-        valid_refs = {str(rm.role_id) for rm in self.roles} | {nr.key for nr in self.new_roles}
-        # Products sometimes name their role ("Seed Distributor") instead of
-        # giving its id/key - map those back rather than dropping them.
-        ref_by_name = {by_id[rm.role_id].name.lower(): str(rm.role_id) for rm in self.roles}
-        ref_by_name.update({nr.role.lower(): nr.key for nr in self.new_roles})
-        seen_names: set[str] = set()
+        seen: set[frozenset[str]] = set()
         products: list[ProductItem] = []
         for p in self.products:
-            ref = aliases.get(p.role, p.role)
-            if ref not in valid_refs:
-                ref = ref_by_name.get(ref.lower(), ref)
-            key = p.name.strip().lower()
-            if ref not in valid_refs or not key or key in seen_names or _PLACEHOLDER_RE.search(p.name):
+            name = clean_product_name(p.name)
+            if len(name) < 2 or says_nothing(name) or _PLACEHOLDER_RE.search(name):
                 continue
-            seen_names.add(key)
-            products.append(ProductItem(name=p.name.strip(), kind=p.kind, role=ref, seen=p.seen))
+            proof = source.find_product(name, p.quote)
+            if proof is None:
+                self.dropped.append(name)
+                continue
+            name = clean_product_name(proof.name or name)
+            key = frozenset(key_stems(name))
+            if not key or key in seen or len(name) > MAX_NAME_CHARS:
+                continue
+            seen.add(key)
+            name = name[:1].upper() + name[1:]
+            products.append(
+                ProductItem(
+                    name=name,
+                    kind="service" if _SERVICE_RE.search(name) else p.kind,
+                    quote=p.quote, proof_text=proof.text, proof_url=proof.url, foreign=proof.foreign,
+                )
+            )
+
+        if len(self.dropped) >= 3 and not products and not context.get("final_attempt"):
+            raise ValueError(
+                "none of these products/services is named in the source text: "
+                f"{self.dropped[:8]}. List only what the source text itself names, in its own words, "
+                "or return an empty products list"
+            )
         self.products = products[:MAX_PRODUCTS]
 
-        # A role with no product/service behind it is an unsupported guess.
-        used_refs = {p.role for p in self.products}
-        self.roles = [rm for rm in self.roles if str(rm.role_id) in used_refs]
-        self.new_roles = [nr for nr in self.new_roles if nr.key in used_refs]
-
-        if not self.products or (not self.roles and not self.new_roles):
-            hard.append(
-                "no usable answer: give at least one role (from the ROLE LIST, or in new_roles - "
-                "non-agriculture businesses go under group 'Non-agriculture') and at least "
-                f"{MIN_PRODUCTS} products/services whose `role` is one of those roles"
-            )
-        elif len(self.products) < MIN_PRODUCTS:
-            soft.append(
-                f"only {len(self.products)} distinct products/services whose `role` is one of this "
-                f"company's roles {sorted(valid_refs)}; at least {MIN_PRODUCTS} are required "
-                "(add the most typical offerings for those roles)"
-            )
-
-        errors = hard + ([] if final_attempt else soft)
-        if errors:
-            raise ValueError("; ".join(errors[:6]))
+        activities = []
+        for x in self.activities[:MAX_ACTIVITIES]:
+            proof = source.find_quote(x.quote) if len(x.quote.split()) >= 2 or source.has_foreign_page else None
+            if proof:
+                activities.append(Activity(what=x.what, quote=x.quote, proof_text=proof.text))
+        self.activities = activities
         return self
+
+
+# ─────────────────────── Question 2: the roles ───────────────────────
+
+class RoleCheck(BaseModel):
+    role_id: int = Field(description="Number of the role in the ROLE LIST.")
+    role: str = Field(default="", description="Its name, copied from the ROLE LIST.")
+    because: str = Field(default="", description="What the facts say, max 10 words.")
+    fits: bool
+    business_types: list[str] = Field(
+        default_factory=list,
+        description="Only the option(s) of that role's code that the facts show. [] if they don't say.",
+    )
+    facts: list[int] = Field(
+        default_factory=list, description="Numbers of ALL facts that belong to this role (products included)."
+    )
+
+    @field_validator("role_id", mode="before")
+    @classmethod
+    def _plain_id(cls, v):
+        # "R12" / "12" / 12 -> 12
+        return v.strip().lstrip("Rr#") if isinstance(v, str) else v
+
+    @field_validator("facts", mode="before")
+    @classmethod
+    def _numbers(cls, v):
+        v = v if isinstance(v, list) else [v]
+        return [int(x) for x in (str(x).strip(" FfNn#.") for x in v) if x.isdigit()]
+
+    @field_validator("business_types", mode="before")
+    @classmethod
+    def _list(cls, v):
+        return [str(x) for x in v] if isinstance(v, list) else [v] if isinstance(v, str) and v else []
+
+
+class RoleChecks(BaseModel):
+    checks: list[RoleCheck] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_malformed(cls, data):
+        """One unusable entry must not cost the whole answer."""
+        if isinstance(data, dict):
+            data["checks"] = [
+                c for c in data.get("checks") or []
+                if isinstance(c, dict) and str(c.get("role_id", "")).strip(" Rr#").isdigit() and isinstance(c.get("fits"), bool)
+            ]
+        return data
+
+
+@dataclass(frozen=True)
+class RoleMatch:
+    role: Role
+    business_types: list[str]
+    facts: frozenset[int]  # numbers of the facts that show it
+
+
+def _plain(name: str) -> str:
+    name = re.sub(r"\((?:M|3PM|EI|D|F|R|B|SP|G|EI\+D)\)\s*$", "", name.strip())  # the code after it
+    return re.sub(r"[^a-z0-9]+", " ", name.lower()).strip()
+
+
+def _role_meant(check: RoleCheck, taxonomy: Taxonomy) -> Role | None:
+    """Number and name must agree. AIs mix up numbers more than names, so a
+    name that exists exactly once in the list wins over a different number."""
+    by_number, name = taxonomy.by_id.get(check.role_id), _plain(check.role)
+    if by_number and (not name or _plain(by_number.name).startswith(name) or name.startswith(_plain(by_number.name))):
+        return by_number
+    same_name = [r for r in taxonomy.roles if _plain(r.name) == name]
+    return same_name[0] if len(same_name) == 1 else None
+
+
+def proven_roles(answer: RoleChecks, n_facts: int) -> list[RoleMatch]:
+    """The roles to keep: in the user's list, judged to fit, and supported by
+    at least one of the `n_facts` proven facts."""
+    taxonomy = get_taxonomy()
+    kept: dict[int, RoleMatch] = {}
+    for check in answer.checks:
+        role = _role_meant(check, taxonomy)
+        facts = frozenset(n for n in check.facts if 1 <= n <= n_facts)
+        if not check.fits or role is None or not facts:
+            continue
+        allowed = {o.lower(): o for o in role.business_types_allowed}
+        chosen = [allowed[b.strip().lower()] for b in check.business_types if b.strip().lower() in allowed]
+        if not chosen:
+            # Only facts: a role with one possible type, or a type that is
+            # in the role's own name ("Seed Distributor" is a Distributor).
+            in_name = [o for o in role.business_types_allowed if re.search(rf"\b{re.escape(o)}\b", role.name, re.I)]
+            if len(role.business_types_allowed) == 1:
+                chosen = list(role.business_types_allowed)
+            elif len(in_name) == 1:
+                chosen = in_name
+        if before := kept.get(role.id):
+            chosen, facts = [*before.business_types, *chosen], before.facts | facts
+        kept[role.id] = RoleMatch(role=role, business_types=list(dict.fromkeys(chosen)), facts=facts)
+    return list(kept.values())
 
 
 # ─────────────────────── Resolved result (stored / exported) ───────────────────────
 
 class ResolvedRole(BaseModel):
-    ref: str  # role id as string, or new-role key
-    role_id: int | None  # None for new (unlisted) roles
+    role_id: int
     group: str
     entity: str
     role: str
     business_types: list[str]
-    is_new_role: bool
-    is_new_entity: bool
-    note: str = ""  # evidence (listed) / reason (new)
+    note: str = ""  # the source's own words that show this role
 
 
 class ResolvedProduct(BaseModel):
     name: str
     kind: str  # product | service
-    source: str  # website | web_search | inferred
-    role_ref: str
+    source: str  # website | web_search
+    role_id: int | None = None  # None: no listed role fits
+    proof_text: str = ""
+    proof_url: str | None = None
+
+
+def confidence_level(url_read: UrlReadResult, proven: int) -> str:
+    """Worked out from the evidence, never from the AI's own opinion:
+    High    the company's own site, its name is on it, 3+ proven products
+    Medium  the company's own site with something proven
+    Low     everything else (web search reports, sites naming no product)"""
+    if url_read.source in WEBSITE_SOURCES and proven:
+        return "High" if proven >= 3 and url_read.name_on_site else "Medium"
+    return "Low"
 
 
 class AgriProfile(BaseModel):
     description: str
-    is_agriculture: bool
-    confidence: float
+    confidence: str  # High | Medium | Low
     roles: list[ResolvedRole]
     products: list[ResolvedProduct]
 
-    def role_by_ref(self) -> dict[str, ResolvedRole]:
-        return {r.ref: r for r in self.roles}
-
-    @property
-    def has_new(self) -> bool:
-        return any(r.is_new_role for r in self.roles)
-
     def summary_label(self) -> str:
-        """Short one-line label for the companies table, e.g.
-        'Seeds & biologicals: Seed Distributor, Seed Importer / Exporter · Fertilizers: ...'."""
-        by_entity: dict[str, list[str]] = {}
-        for r in self.roles:
-            by_entity.setdefault(r.entity, []).append(r.role + (" (NEW)" if r.is_new_role else ""))
-        return " · ".join(f"{e}: {', '.join(rs)}" for e, rs in by_entity.items())[:500]
+        return roles_label([(r.entity, r.role) for r in self.roles])
+
+
+def roles_label(pairs: list[tuple[str, str]]) -> str:
+    """Short one-line label for the companies table, e.g.
+    'Seeds & biologicals: Seed Distributor, Seed Importer / Exporter · Fertilizers: ...'."""
+    by_entity: dict[str, list[str]] = {}
+    for entity, role in pairs:
+        by_entity.setdefault(entity, []).append(role)
+    return " · ".join(f"{e}: {', '.join(rs)}" for e, rs in by_entity.items())[:500]
 
 
 # ─────────────────────────── Pipeline result ───────────────────────────
+
+# Project/Job `mode` of the Description Finder section: only a company
+# description is written (core/description_writer.py). Every other mode runs
+# the full agriculture analysis.
+DESCRIPTION_MODE = "description"
+
 
 class CompanyResult(BaseModel):
     company_id: str
@@ -343,9 +391,12 @@ class CompanyResult(BaseModel):
     url: str | None = None
 
     url_read: UrlReadResult
-    profile: AgriProfile | None = None
+    profile: AgriProfile | None = None  # roles + products analysis
+    description: str | None = None  # Description Finder (DESCRIPTION_MODE)
 
     success: bool = True
+    # Nothing trustworthy could be read: no roles, no products, no guesses.
+    needs_source: bool = False
     error: str | None = None
     processing_time_ms: int = 0
 

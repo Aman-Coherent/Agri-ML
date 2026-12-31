@@ -14,6 +14,7 @@ async function request<T>(
   init?: RequestInit
 ): Promise<T> {
   const res = await fetch(`${BACKEND_URL}${path}`, {
+    cache: "no-store",
     ...init,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -26,7 +27,9 @@ async function request<T>(
     let message = `Request failed with status ${res.status}`;
     try {
       const data = await res.json();
-      message = data.detail || data.error || message;
+      // A list = the backend's field-by-field validation errors.
+      const detail = Array.isArray(data.detail) ? data.detail.map((d: { msg?: string }) => d.msg).join(". ") : data.detail;
+      message = detail || data.error || message;
     } catch {
       // ignore body parse errors
     }
@@ -43,46 +46,70 @@ async function request<T>(
 
 // ─────────────────────────── Types ───────────────────────────
 
+// Project mode of the Description Finder section (descriptions only). Every
+// other mode runs the full entities/roles + products analysis.
+export const DESCRIPTION_MODE = "description" as const;
+
 export interface Project {
   id: string;
   name: string;
   description: string | null;
-  mode: "classification" | "generation" | "both";
+  mode: "classification" | "generation" | "both" | typeof DESCRIPTION_MODE;
   total_companies: number;
   created_at: string;
   updated_at: string;
   latest_job_status: string | null;
+  // Companies per status; only when one project is asked for.
+  counts: Partial<Record<CompanyStatus, number>> | null;
 }
+
+export type JobStatus = "PENDING" | "QUEUED" | "RUNNING" | "PAUSED" | "COMPLETED" | "FAILED" | "CANCELLED";
 
 export interface Job {
   id: string;
   project_id: string;
-  status: "PENDING" | "QUEUED" | "RUNNING" | "PAUSED" | "COMPLETED" | "FAILED" | "CANCELLED";
+  status: JobStatus;
   mode: string;
   concurrency: number;
   total: number;
   done: number;
   failed: number;
-  skipped: number;
+  needs_source: number | null;
   error_message: string | null;
+  note: string | null; // why a running job is waiting right now
   started_at: string | null;
   finished_at: string | null;
   created_at: string;
 }
 
+/** What a new run should process. */
+export type JobScope = "pending" | "failed" | "needs_source";
+
+/** Which columns of the uploaded file hold what. */
+export interface ColumnChoice {
+  native_id: string | null;
+  company_name: string | null;
+  url: string | null;
+  location: string[];
+}
+
 export interface UploadCsvResult {
+  saved: boolean; // false = only a preview, nothing was changed
+  columns: string[];
+  chosen: ColumnChoice;
   total_rows: number;
   with_website: number;
-  without_website: number;
-  preview: Record<string, string>[];
-  errors: { row: number; message: string }[];
-  detected_columns: {
-    native_id: string | null;
-    company_name: string | null;
-    url: string | null;
-    location: string | null;
-  };
+  with_email_website: number;
+  skipped: number;
+  problems: { row: number; message: string }[];
+  duplicate_ids: number;
+  unusable_websites: number;
+  emails_removed: number;
+  preview: { native_id: string | null; company_name: string; location: string | null; url: string | null }[];
 }
+
+export type CompanyStatus = "pending" | "done" | "needs_source" | "failed";
+export type CompanyFilter = CompanyStatus | "no_products";
 
 export interface Company {
   id: string;
@@ -91,38 +118,40 @@ export interface Company {
   company_name: string;
   location: string | null;
   url: string | null;
-  status: "pending" | "running" | "done" | "failed";
-  url_read_source:
-    | "direct_fetch"
-    | "jina_reader"
-    | "compound_beta"
-    | "web_search"
-    | "name_location"
-    | "none"
-    | null;
-  url_read_success: boolean | null;
+  status: CompanyStatus;
+  url_read_source: "direct_fetch" | "jina_reader" | "compound_beta" | "web_search" | "name_location" | "none" | null;
   url_error: string | null;
+  source_url: string | null; // the page the facts came from
   description: string | null;
-  is_agriculture: boolean | null;
-  has_new_roles: boolean | null;
   display_label: string | null;
-  classification_confidence: number | null;
+  confidence_level: string | null; // High | Medium | Low
   products_count: number;
-  processing_time_ms: number | null;
   error_message: string | null;
 }
 
 export interface CompanyProduct {
   name: string;
-  category: string; // the role this product/service belongs to
   kind: "product" | "service";
-  source: "website" | "web_search" | "inferred";
+  source: "website" | "web_search";
+  proof_text: string | null; // the sentence that names it
+  proof_url: string | null; // the page it is on
+  role: string; // "" = no listed role
   entity: string;
   business_types: string;
-  is_new_role: boolean;
 }
 
-export type ExportKind = "entities" | "new_roles" | "products";
+export interface ProjectStats {
+  total_companies: number;
+  with_products: number;
+  needs_source: number;
+  no_listed_role: number;
+  total_products: number;
+  quoted_products: number;
+  hidden_products: number;
+  by_category: Record<string, number>;
+}
+
+export type ExportKind = "entities" | "products" | "descriptions";
 
 export interface CompanyPage {
   companies: Company[];
@@ -139,6 +168,8 @@ export interface ApiKey {
   base_url: string | null;
   is_active: boolean;
   created_at: string;
+  problem: string | null; // why the provider refuses this key
+  checked_at: string | null;
 }
 
 export interface ModelUsage {
@@ -194,18 +225,21 @@ export const api = {
   deleteProject: (token: string, id: string) =>
     request<{ status: string }>(`/api/projects/${id}`, token, { method: "DELETE" }),
 
-  uploadCsv: (token: string, projectId: string, file: File) => {
+  /**
+   * `preview`: only reports what would be imported (nothing is changed), so
+   * the user can check the columns first. `columns` null = detect them.
+   */
+  uploadCsv: (token: string, projectId: string, file: File, columns: ColumnChoice | null, preview: boolean) => {
     const form = new FormData();
     form.append("file", file);
-    return request<UploadCsvResult>(`/api/projects/${projectId}/upload-csv`, token, {
-      method: "POST",
-      body: form,
-    });
+    form.append("preview", String(preview));
+    if (columns) form.append("columns", JSON.stringify(columns));
+    return request<UploadCsvResult>(`/api/projects/${projectId}/upload-csv`, token, { method: "POST", body: form });
   },
 
   // ─────────────────────────── Jobs ───────────────────────────
 
-  createJob: (token: string, body: { project_id: string; mode?: string; concurrency?: number }) =>
+  createJob: (token: string, body: { project_id: string; concurrency?: number; what?: JobScope }) =>
     request<Job>("/api/jobs", token, { method: "POST", body: JSON.stringify(body) }),
 
   getJob: (token: string, id: string) => request<Job>(`/api/jobs/${id}`, token),
@@ -222,22 +256,18 @@ export const api = {
   cancelJob: (token: string, id: string) =>
     request<{ status: string }>(`/api/jobs/${id}/cancel`, token, { method: "POST" }),
 
-  // Returns the brand new Job created to reprocess just the failed
-  // companies (never the same job_id - see backend docstring for why).
-  retryFailed: (token: string, id: string) =>
-    request<Job>(`/api/jobs/${id}/retry-failed`, token, { method: "POST" }),
-
   // ─────────────────────────── Companies ───────────────────────────
 
   listCompanies: (
     token: string,
-    params: { projectId: string; cursor?: string; limit?: number; status?: string }
+    params: { projectId: string; cursor?: string; limit?: number; status?: CompanyFilter; search?: string }
   ) => {
-    const search = new URLSearchParams({ project_id: params.projectId });
-    if (params.cursor) search.set("cursor", params.cursor);
-    if (params.limit) search.set("limit", String(params.limit));
-    if (params.status) search.set("status", params.status);
-    return request<CompanyPage>(`/api/companies?${search.toString()}`, token);
+    const query = new URLSearchParams({ project_id: params.projectId });
+    if (params.cursor) query.set("cursor", params.cursor);
+    if (params.limit) query.set("limit", String(params.limit));
+    if (params.status) query.set("status", params.status);
+    if (params.search) query.set("search", params.search);
+    return request<CompanyPage>(`/api/companies?${query.toString()}`, token);
   },
 
   getCompanyProducts: (token: string, companyId: string) =>
@@ -248,24 +278,17 @@ export const api = {
 
   // ─────────────────────────── Export ───────────────────────────
 
-  exportUrl: (projectId: string, fmt: "csv" | "json", token: string, kind: ExportKind = "products", jobId?: string) => {
-    const search = new URLSearchParams({ fmt, kind, token });
-    if (jobId) search.set("job_id", jobId);
-    return `${BACKEND_URL}/api/export/${projectId}?${search.toString()}`;
+  /** Builds the file on the server; the returned link works for one hour. */
+  prepareExport: async (token: string, projectId: string, fmt: "csv" | "json", kind: ExportKind) => {
+    const ready = await request<{ download_path: string; filename: string; size_bytes: number }>(
+      `/api/export/${projectId}?fmt=${fmt}&kind=${kind}`,
+      token,
+      { method: "POST" }
+    );
+    return { ...ready, url: `${BACKEND_URL}${ready.download_path}` };
   },
 
-  getStats: (token: string, projectId: string, jobId?: string) => {
-    const search = jobId ? `?job_id=${jobId}` : "";
-    return request<{
-      total_companies: number;
-      total_products: number;
-      new_roles: number;
-      by_category: Record<string, number>;
-    }>(
-      `/api/export/${projectId}/stats${search}`,
-      token
-    );
-  },
+  getStats: (token: string, projectId: string) => request<ProjectStats>(`/api/export/${projectId}/stats`, token),
 
   // ─────────────────────────── Settings ───────────────────────────
 
@@ -296,13 +319,13 @@ export const api = {
 
   getUsageSummary: (token: string) => request<ProviderUsageSummary[]>("/api/settings/usage/summary", token),
 
-  streamUrl: (jobId: string, token: string) => `${BACKEND_URL}/api/stream/${jobId}?token=${encodeURIComponent(token)}`,
+  checkApiKeys: (token: string) => request<ApiKey[]>("/api/settings/keys/check", token, { method: "POST" }),
 
-  getCircuitStatus: (token: string) =>
-    request<{ state: "CLOSED" | "OPEN" | "HALF_OPEN"; failures: number; reset_in_s: number }>(
-      "/api/jobs/circuit-status/jina",
-      token
-    ),
+  /** A link to one job's live progress. Holds a ticket for just that, not the login. */
+  streamUrl: async (token: string, jobId: string) => {
+    const { ticket } = await request<{ ticket: string }>(`/api/stream/${jobId}/ticket`, token, { method: "POST" });
+    return `${BACKEND_URL}/api/stream/${jobId}?ticket=${encodeURIComponent(ticket)}`;
+  },
 };
 
 export { BACKEND_URL };

@@ -1,26 +1,29 @@
 "use client";
 
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { keepPreviousData, useInfiniteQuery } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useEffect, useMemo, useRef } from "react";
 
-import { api } from "@/lib/api";
+import { api, type CompanyFilter } from "@/lib/api";
 
 const PAGE_SIZE = 50;
 const ROW_HEIGHT = 52;
 
-export function useCompanyTable(projectId: string, token: string | null, statusFilter?: string) {
+export function useCompanyTable(projectId: string, token: string | null, filter?: CompanyFilter, search?: string) {
   const parentRef = useRef<HTMLDivElement | null>(null);
 
   const query = useInfiniteQuery({
-    queryKey: ["companies", projectId, statusFilter],
+    queryKey: ["companies", projectId, filter, search],
     queryFn: ({ pageParam }) =>
       api.listCompanies(token as string, {
         projectId,
         cursor: pageParam as string | undefined,
         limit: PAGE_SIZE,
-        status: statusFilter,
+        status: filter,
+        search: search || undefined,
       }),
+    // Keeps the old rows on screen while another filter loads.
+    placeholderData: keepPreviousData,
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (lastPage) => lastPage.next_cursor ?? undefined,
     enabled: !!token,
@@ -63,6 +66,11 @@ export function useCompanyTable(projectId: string, token: string | null, statusF
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lastItemIndex, rows.length, hasMore, query.isFetchingNextPage]);
 
+  // Another filter or search starts at the top of its list.
+  useEffect(() => {
+    parentRef.current?.scrollTo({ top: 0 });
+  }, [filter, search]);
+
   return {
     parentRef,
     rows,
@@ -70,7 +78,6 @@ export function useCompanyTable(projectId: string, token: string | null, statusF
     virtualizer,
     virtualItems,
     isLoading: query.isLoading,
-    isFetchingNextPage: query.isFetchingNextPage,
-    refetch: query.refetch,
+    error: query.error,
   };
 }

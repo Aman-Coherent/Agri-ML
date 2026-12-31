@@ -7,6 +7,8 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.core.ai_capacity import NoUsableKeys
+from backend.core.key_check import check_keys
 from backend.db.models import UserApiKey
 
 # The agriculture analysis runs on one pooled model group (llm_router.AGRI_MODEL)
@@ -32,10 +34,18 @@ async def ensure_required_keys(session: AsyncSession, user_id: str, mode: str | 
 
 
 async def load_user_keys(session: AsyncSession, user_id: str) -> list[dict]:
+    """The active keys that work. Raises NoUsableKeys (with the reason) when
+    the user's AI keys are all refused by their provider."""
+    await check_keys(session, user_id)
     result = await session.execute(
         select(UserApiKey).where(UserApiKey.user_id == user_id, UserApiKey.is_active.is_(True))
     )
     keys = result.scalars().all()
+    refused = [k for k in keys if k.problem]
+    keys = [k for k in keys if not k.problem]
+    if not any(k.provider in _LLM_PROVIDERS for k in keys):
+        reasons = " ".join(dict.fromkeys(k.problem for k in refused))
+        raise NoUsableKeys(f"No working AI key. {reasons}".strip())
     return [
         {
             "id": k.id,
