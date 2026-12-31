@@ -343,3 +343,68 @@ async def test_description_finder_falls_back_to_english(monkeypatch):
     monkeypatch.setattr(so, "_capture_usage", lambda *a, **k: __import__("asyncio").sleep(0))
     text = await dw.describe_company(None, "Sato Farm Machines", "Sendai, Japan", None, READ)
     assert text == dw.basic_description("Sato Farm Machines", "Sendai, Japan") and dw.is_english(text)
+
+
+A, B = "Musterhof GmbH is a bakery in Testdorf.", "It was founded in 1921."
+
+
+@pytest.mark.parametrize("text,source,want", [
+    (f"{A} {B}", "Backwaren seit 1921", f"{A} {B}"),
+    (f"{A} {B}", "Backwaren aus Testdorf", A),
+    (f"{A} It is registered under HRB 12345.", "Backwaren. Tel. 0123 45", A),
+    ("Musterhof GmbH employs 1,500 people.", "Wir haben 1.500 Mitarbeiter", "Musterhof GmbH employs 1,500 people."),
+    ("Musterhof GmbH is certified to ISO 9001 and ISO 14001.", "Zertifiziert nach ISO 9001", ""),
+    ("Musterhof GmbH sells bread and cakes.", "", "Musterhof GmbH sells bread and cakes."),
+])
+def test_a_number_that_is_not_in_the_source_is_dropped(text, source, want):
+    from backend.core.description_writer import keep_known_numbers
+    assert keep_known_numbers(text, source, "Musterhof GmbH", "Testdorf") == want
+
+
+def test_numbers_from_the_company_name_and_place_are_known():
+    from backend.core.description_writer import keep_known_numbers
+    text = "Muster 24 GmbH is a bakery based in 12345 Testdorf."
+    assert keep_known_numbers(text, "Brot und Kuchen", "Muster 24 GmbH", "12345 Testdorf") == text
+
+
+async def test_description_finder_drops_an_invented_year(monkeypatch):
+    from backend.core import description_writer as dw, structured_output as so
+    answer = {"description": "Dalton Seeds Ltd is a seed company based in Leeds, UK. It was founded in 1887."}
+
+    async def complete(router, **kw):
+        class R:
+            choices = [type("C", (), {"message": type("M", (), {"content": __import__("json").dumps(answer)})()})()]
+            usage = None
+        return R()
+
+    monkeypatch.setattr(so, "complete", complete)
+    monkeypatch.setattr(so, "_capture_usage", lambda *a, **k: __import__("asyncio").sleep(0))
+    text = await dw.describe_company(None, "Dalton Seeds Ltd", "Leeds, UK", None, READ)
+    assert text == "Dalton Seeds Ltd is a seed company based in Leeds, UK."
+
+
+@pytest.mark.parametrize("text,source,flagged", [
+    ("Musterhof GmbH offers construction and manufacturing of fixtures.", "Konstruktion und Fertigung", True),
+    ("Musterhof GmbH offers design and manufacturing of fixtures.", "Konstruktion und Fertigung", False),
+    ("Musterhof GmbH offers plant construction.", "Konstruktion und Anlagenbau", False),
+    ("Musterhof GmbH is a construction company.", "Bauunternehmen. Konstruktion von Hallen", False),
+    ("Musterhof GmbH makes pressing machines.", "Drückmaschinen aus Testdorf", True),
+    ("Musterhof GmbH sells barriers and rotary traffic islands.", "Schranken und Drehkreuze", True),
+    ("Musterhof GmbH offers chromating.", "Verchromen und Eloxieren", True),
+    ("Musterhof GmbH offers galvanizing.", "Galvanik", True),
+    ("Musterhof GmbH offers galvanizing.", "Galvanik und Feuerverzinkung", False),
+    ("Musterhof GmbH offers construction.", "", False),
+])
+def test_known_wrong_translations_are_caught(text, source, flagged):
+    from backend.core.description_writer import mistranslations
+    assert bool(mistranslations(text, source)) is flagged
+
+
+def test_a_wrong_translation_is_sent_back_for_a_fix():
+    from backend.core.description_writer import CompanyDescription
+    text = {"description": "Musterhof GmbH offers construction and manufacturing of fixtures."}
+    with pytest.raises(ValidationError, match="Konstruktion"):
+        CompanyDescription.model_validate(text, context={"source": "Konstruktion und Fertigung"})
+    # Kept on the final attempt rather than failing the company.
+    last = CompanyDescription.model_validate(text, context={"source": "Konstruktion und Fertigung", "final_attempt": True})
+    assert last.description == text["description"]

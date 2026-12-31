@@ -6,6 +6,8 @@ Free checks on the text that was read, done before any AI call:
                     sites taken over by gambling spam.
   - name_on_site(): does the company's name appear on the page or in the
                     address?
+  - domain_has_name(): does the web address itself carry the company's
+                    name? (for addresses found by a web search)
 The AI is asked as well (CompanyFacts.source_is_company); either one can
 reject a page. A rejected page is treated as "no website": nothing from it is
 ever stored.
@@ -91,6 +93,42 @@ def junk_page(text: str, final_url: str | None, company_name: str) -> str | None
 
 def name_tokens(company_name: str) -> list[str]:
     return [w for w in words(company_name) if len(w) > 2 and w not in _GENERIC_NAME_WORDS]
+
+
+# German spelling in web addresses: "Müller" -> mueller (or muller), "Groß" -> gross.
+_ADDRESS_SPELLINGS = (
+    str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss", "Ä": "ae", "Ö": "oe", "Ü": "ue"}),
+    str.maketrans({"ß": "ss"}),
+)
+# Name words that many unrelated businesses have in their addresses too.
+_NOT_DISTINCTIVE = set(
+    "deutsche deutscher deutsches deutschland german germany europe european europa euro "
+    "gesellschaft mbh werk werke handel handels technik metall stahl bau logistik transport elektro".split()
+)
+
+
+def domain_has_name(company_name: str, url: str) -> bool:
+    """Does the web address carry a distinctive word of the company's name?
+    "Kelterei Muster GmbH" -> kelterei-muster.de yes; a directory, a news
+    site or a parent group's site (example-group.com) no."""
+    host = (urlparse(url or "").hostname or "").lower().removeprefix("www.")
+    labels = host.split(".")
+    core = re.sub(r"[^a-z0-9]", "", "".join(labels[:-1]) if len(labels) > 1 else host)
+    first = labels[0] if labels else ""
+    if not core:
+        return False
+    for spelling in _ADDRESS_SPELLINGS:
+        name = company_name.translate(spelling)
+        tokens = [t for t in name_tokens(name) if t not in _NOT_DISTINCTIVE]
+        if any(len(t) >= 4 and t in core for t in tokens):
+            return True
+        # Short names only as the whole first part: "ABC Muster" -> abc.de, abc-muster.de
+        if any(len(t) == 3 and re.fullmatch(rf"{re.escape(t)}(?:[-\d].*)?", first) for t in tokens):
+            return True
+        every = words(name)
+        if len("".join(every[:2])) >= 5 and "".join(every[:2]) in core and not set(every[:2]) <= _NOT_DISTINCTIVE | _GENERIC_NAME_WORDS:
+            return True
+    return False
 
 
 def name_on_site(company_name: str, url: str | None, text: str) -> bool | None:

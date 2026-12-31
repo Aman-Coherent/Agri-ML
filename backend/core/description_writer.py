@@ -47,11 +47,24 @@ DESCRIPTION_RULES = """DESCRIPTION - a factual company profile, as in a business
 - Third person, present tense, plain English. Start with the company's name and what kind \
 of company it is, then where it is based - e.g. "Sunrise Agro Chemicals Pvt Ltd is a crop \
 protection manufacturer based in Pune, India."
-- Then say what it deals in: its main products and/or services, the industry it works in, \
-and who its customers or markets are. Use concrete specifics the source states (product \
-lines, brands, services, sectors served, export markets, years in business, certifications).
-- 2-4 sentences, about 40-90 words, when the source text supports it. When the source \
-says little, write one short sentence - say less rather than guess.
+- Then say what it deals in: its main products and/or services and the industry it works \
+in, naming the product lines, brands and services the source states.
+- Say exactly what the company does with its products. "Makes", "manufactures", "designs" \
+or "produces" only when the source says the company ITSELF does that. A dealer, reseller, \
+distributor, sales partner, agent, installer or repair shop is described as exactly that \
+("sells", "distributes", "is a sales partner for", "installs", "repairs").
+- Every detail must be stated in the source about THIS company: customer groups, markets, \
+regions, certifications, numbers, years, register numbers, "24/7". If the source does not \
+say it about this company, leave it out.
+- Text about a parent group, sister companies, partners, customers, advertisers or other \
+businesses on the page is NOT about this company - never use it.
+- Only what the company does now - no former business lines, no history.
+- Technical terms: use the standard English trade term (e.g. German "Drückmaschinen" = metal \
+spinning machines, "Kanten" = sheet-metal bending, "Ausklinken" = notching, "Konstruktion" = \
+design and engineering, not construction). When unsure of the exact term, describe it in \
+more general words instead. No untranslated words (brand and product names stay as they are).
+- 2-3 sentences, at most about 70 words. When the source says little, write one short \
+sentence - say less rather than guess.
 - Never write in the company's own voice ("we", "our", "us") and never copy slogans or \
 marketing claims ("leading", "world-class", "trusted", "best quality").
 - Never say what the company is NOT and never judge which industry it does or doesn't \
@@ -74,7 +87,7 @@ Respond with ONE minified JSON object on a single line - no line breaks, no pros
 markdown fences - matching exactly this shape:
 {schema}"""
 
-MAX_WORDS = 130
+MAX_WORDS = 100
 
 
 # ─────────────────────────── Phrasing guards ───────────────────────────
@@ -223,6 +236,35 @@ def is_english(text: str) -> bool:
     return foreign < 2 if english == 0 else foreign < 3 * english
 
 
+# German technical words the free AI models were seen translating wrongly:
+# (word in the source, the wrong English, unless the source also has this, the fix).
+_FALSE_FRIENDS = [
+    (re.compile(p, re.I), re.compile(w, re.I), re.compile(u, re.I) if u else None, fix)
+    for p, w, u, fix in (
+        (r"konstruktion", r"(?<!plant )(?<!steel )(?<!metal )(?<!timber )\bconstruction\b", r"\b(?:hoch|tief|roh|holz|stahl|schl[üu]ssel)?bau(?:unternehmen|firma|gewerbe|arbeiten|leistungen)?\b",
+         '"Konstruktion" means design and engineering, not construction'),
+        (r"metalldr[üu]ck|dr[üu]ckmaschin|dr[üu]cktechnik|dr[üu]ckteil", r"\bpress(?:ing|ed)?\b", r"\bpressen\b|stanz",
+         '"Drücken" (Metalldrücken, Drückmaschinen) is metal spinning, not pressing'),
+        (r"drucksieb", r"\bpressure screens?\b", None, '"Drucksiebe" are printing screens for screen printing, not pressure screens'),
+        (r"nachleucht", r"\blong[- ]lasting\b", None, '"nachleuchtend" means glow-in-the-dark (photoluminescent), not long-lasting'),
+        (r"drehkreuz", r"\btraffic islands?\b|\brotary (?:traffic|island)", None, '"Drehkreuze" are turnstiles'),
+        (r"verchrom", r"\bchromat(?:ing|ed)\b", r"chromatier", '"Verchromen" is chrome plating, not chromating'),
+        (r"galvanik", r"\bgalvani[sz](?:ing|ed)\b", r"verzink", '"Galvanik" is electroplating; galvanizing is zinc coating (Verzinken)'),
+        (r"ausklink", r"\bchamfer", r"\bfase|anfas", '"Ausklinken" is notching, not chamfering'),
+    )
+]
+
+
+def mistranslations(text: str, source: str | None) -> list[str]:
+    """Known wrong translations of German technical words in the source."""
+    if not source:
+        return []
+    return [
+        fix for in_source, wrong, unless, fix in _FALSE_FRIENDS
+        if wrong.search(text) and in_source.search(source) and not (unless and unless.search(source))
+    ]
+
+
 def description_violations(text: str) -> list[str]:
     """Phrasing the DESCRIPTION rules forbid, as corrective messages for the model."""
     problems = []
@@ -267,6 +309,28 @@ def tidy_description(text: str | None) -> str:
     # Descriptions must be English. "" makes every caller use an English
     # sentence instead (basic_description, or one made of checked products).
     return text if is_english(text) else ""
+
+
+_NUMBER_RE = re.compile(r"\d+")
+# "1.500" / "1,500" / "1 500" are all 1500.
+_THOUSANDS_RE = re.compile(r"(?<=\d)[.,'\u00a0 ](?=\d{3}(?!\d))")
+
+
+def _numbers(text: str | None, *, grouped_too: bool = True) -> set[str]:
+    text = text or ""
+    joined = set(_NUMBER_RE.findall(_THOUSANDS_RE.sub("", text)))
+    return joined | set(_NUMBER_RE.findall(text)) if grouped_too else joined
+
+
+def keep_known_numbers(text: str, *sources: str | None) -> str:
+    """Drops every sentence with a number - a year, a register number, a
+    quantity, an ISO standard - that is not in the source text (or in the
+    company's name and place from the file). Numbers are the easiest facts
+    to get wrong and the hardest for a reader to doubt."""
+    if not text or not _NUMBER_RE.search(text):
+        return text
+    known = set().union(*(_numbers(s) for s in sources))
+    return " ".join(s for s in _sentences(text) if _numbers(s, grouped_too=False) <= known)
 
 
 def _tidy(text: str | None) -> str:
@@ -420,7 +484,7 @@ class CompanyDescription(BaseModel):
 
     @model_validator(mode="after")
     def _check_phrasing(self, info: ValidationInfo) -> "CompanyDescription":
-        """Validation context (optional): {"final_attempt": bool}.
+        """Validation context (optional): {"final_attempt": bool, "source": the source text}.
 
         Deliberately no minimum length: asking for more words just made the
         model pad it with guesses."""
@@ -434,9 +498,10 @@ class CompanyDescription(BaseModel):
         problems = description_violations(text)
         if not is_english(text):
             problems.append("it is not in English - write it in English")
+        problems += [f"wrong translation: {fix}" for fix in mistranslations(text, context.get("source"))]
         words = len(text.split())
         if words > MAX_WORDS:
-            problems.append(f"it is {words} words - keep it to 2-4 sentences, at most about 90 words")
+            problems.append(f"it is {words} words - keep it to 2-3 sentences, at most about 70 words")
         if problems and not context.get("final_attempt"):
             raise ValueError("description breaks the DESCRIPTION rules: " + "; ".join(problems))
         self.description = tidy_description(text)
@@ -498,6 +563,7 @@ async def describe_company(
         router,
         AGRI_MODEL,
         schema_cls=CompanyDescription,
+        validation_context={"source": url_read.markdown},
         temperature=0.1,
         # ~150 tokens of JSON, plus headroom for reasoning models (gpt-oss
         # counts hidden reasoning here too).
@@ -505,4 +571,5 @@ async def describe_company(
     )
     if not result.source_is_company:
         return None
-    return result.description or basic_description(company_name, location)
+    text = keep_known_numbers(result.description, url_read.markdown, company_name, clean_location(location))
+    return text or basic_description(company_name, location)

@@ -41,7 +41,7 @@ from redis.asyncio import Redis
 
 from backend.core.circuit_breaker import ContentUnavailable, jina_breaker
 from backend.core.models import SourcePage, UrlReadResult, UrlReadSource
-from backend.core.site_checks import junk_page, name_on_site
+from backend.core.site_checks import domain_has_name, junk_page, name_on_site
 from backend.core.usage_tracker import record_usage
 
 logger = logging.getLogger("url_reader")
@@ -673,9 +673,15 @@ async def find_by_search(
     *,
     redis: Redis | None = None,
     search_pool: GroqSearchPool | None = None,
+    own_site_only: bool = False,
 ) -> UrlReadResult:
     """Web search by name + location. Reads the official website it reports
-    when there is one; otherwise returns the report itself. Never raises."""
+    when there is one; otherwise returns the report itself. Never raises.
+
+    `own_site_only` (Description Finder): the report itself is never the
+    source, and the website it names only when the address carries the
+    company's name. A report, a directory page or a parent group's site put
+    other companies' facts into the descriptions; "Needs source" is better."""
     if not search_pool:
         return _no_source("no_search_key")
     key = _search_cache_key(company_name, location)
@@ -691,7 +697,14 @@ async def find_by_search(
         if report is None:
             return _no_source("web_search_busy", busy=True)
         await _store(redis, key, report)
-    if site := official_website(report.markdown):
+    site = official_website(report.markdown)
+    if own_site_only:
+        if not site:
+            return _no_source("web_search_no_own_website")
+        if not domain_has_name(company_name, site):
+            return _no_source("web_search_site_not_own")
+        return await read_website(company_name, site, must_show_name=True, redis=redis)
+    if site:
         own_site = await read_website(company_name, site, must_show_name=True, redis=redis)
         if own_site.success:
             return own_site
