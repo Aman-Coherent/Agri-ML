@@ -54,62 +54,29 @@ class Taxonomy:
     def by_id(self) -> dict[int, Role]:
         return {r.id: r for r in self.roles}
 
-    @property
-    def groups(self) -> list[str]:
-        return list(dict.fromkeys(r.group for r in self.roles))
-
-    @property
-    def entities(self) -> list[str]:
-        return list(dict.fromkeys(r.entity for r in self.roles))
-
-    def group_of_entity(self, entity: str) -> str | None:
-        for r in self.roles:
-            if r.entity.lower() == entity.strip().lower():
-                return r.group
-        return None
-
-    def canonical_entity(self, entity: str) -> str | None:
-        """Exact listed spelling of an entity name, matched case-insensitively."""
-        for name in self.entities:
-            if name.lower() == entity.strip().lower():
-                return name
-        return None
-
-    def canonical_group(self, group: str) -> str | None:
-        for name in self.groups:
-            if name.lower() == group.strip().lower():
-                return name
-        return None
-
     def code_legend(self) -> dict[str, tuple[str, ...]]:
         legend: dict[str, tuple[str, ...]] = {}
         for r in self.roles:
             legend.setdefault(r.code, r.business_types_allowed)
         return legend
 
-    def render_for_prompt(self) -> str:
-        """Compact, byte-stable rendering (~2.6K tokens for 240 roles) used as
-        the static prefix of every analysis prompt. Kept identical across
-        companies so provider-side prompt caching can reuse it."""
-        lines = ["BUSINESS TYPE CODES (the options each code allows):"]
+    def legend(self) -> str:
+        lines = []
         for code, options in self.code_legend().items():
-            if code:
-                label = " | ".join(options) if options else "no business type (leave business_types empty)"
-                lines.append(f"  {code} = {label}")
-        lines.append("  (no code) = no business type (leave business_types empty)")
-        lines.append("")
-        lines.append("ROLE LIST - format: Entity: <role id> <role name> (<code>); ...")
-        current_group = None
-        by_entity: dict[str, list[Role]] = {}
-        for r in self.roles:
-            by_entity.setdefault(r.entity, []).append(r)
-        for entity, roles in by_entity.items():
-            if roles[0].group != current_group:
-                current_group = roles[0].group
-                lines.append(f"# GROUP: {current_group}")
-            parts = [f"{r.id} {r.name}" + (f" ({r.code})" if r.code else "") for r in roles]
-            lines.append(f"{entity}: " + "; ".join(parts))
-        return "\n".join(lines)
+            if code and options:
+                lines.append(f"  {code} = {' | '.join(options)}")
+        return "\n".join([*lines, "  G or no code = no business type (leave business_types empty)"])
+
+
+def render_roles(roles: list[Role] | tuple[Role, ...]) -> str:
+    """"Entity: <id> <role name> (<code>); ..." - one line per entity."""
+    by_entity: dict[str, list[Role]] = {}
+    for r in roles:
+        by_entity.setdefault(r.entity, []).append(r)
+    return "\n".join(
+        f"{entity}: " + "; ".join(f"{r.id} {r.name}" + (f" ({r.code})" if r.code else "") for r in group)
+        for entity, group in by_entity.items()
+    )
 
 
 @lru_cache

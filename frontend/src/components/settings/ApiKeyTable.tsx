@@ -1,9 +1,20 @@
 "use client";
 
+import { useState } from "react";
 import { formatDistanceToNow } from "date-fns";
-import { Trash2 } from "lucide-react";
+import { CheckCircle2, Trash2, XCircle } from "lucide-react";
 import { toast } from "sonner";
 
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -16,7 +27,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { api, ApiError, type ApiKey, type KeyUsage } from "@/lib/api";
+import { api, type ApiKey, type KeyUsage } from "@/lib/api";
 
 function formatNumber(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
@@ -61,7 +72,7 @@ function RemainingCell({ usage }: { usage: KeyUsage | undefined }) {
 
   const tracked = usage.models.filter((m) => m.limit_requests_per_day != null || m.limit_tokens_per_day != null);
   if (tracked.length === 0) {
-    return <span className="text-xs text-muted-foreground">Not published</span>;
+    return <span className="text-xs text-muted-foreground">Not told by provider</span>;
   }
 
   // Whichever model is closest to being exhausted is the most useful single
@@ -87,6 +98,23 @@ function RemainingCell({ usage }: { usage: KeyUsage | undefined }) {
   );
 }
 
+/** What the provider said when the key was last tried. */
+function WorksCell({ apiKey }: { apiKey: ApiKey }) {
+  if (apiKey.problem) {
+    return (
+      <p className="flex max-w-60 items-start gap-1.5 text-xs whitespace-normal text-red-600 dark:text-red-500">
+        <XCircle className="mt-0.5 size-3.5 shrink-0" /> {apiKey.problem}
+      </p>
+    );
+  }
+  if (!apiKey.checked_at) return <span className="text-xs text-muted-foreground">Not checked</span>;
+  return (
+    <span className="flex items-center gap-1.5 text-xs text-emerald-600 dark:text-emerald-500">
+      <CheckCircle2 className="size-3.5" /> Works
+    </span>
+  );
+}
+
 export function ApiKeyTable({
   keys,
   usage,
@@ -98,89 +126,110 @@ export function ApiKeyTable({
   token: string | null;
   onChanged: () => void;
 }) {
-  async function handleToggle(id: string) {
+  const [toDelete, setToDelete] = useState<ApiKey | null>(null);
+
+  async function run(action: (token: string) => Promise<unknown>, done?: string) {
     if (!token) return;
     try {
-      await api.toggleApiKey(token, id);
-      onChanged();
+      await action(token);
+      if (done) toast.success(done);
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : "Failed to update key");
+      toast.error((err as Error).message || "That did not work. Please try again.");
     }
+    onChanged();
   }
 
-  async function handleDelete(id: string) {
-    if (!token) return;
-    try {
-      await api.deleteApiKey(token, id);
-      toast.success("Key removed");
-      onChanged();
-    } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : "Failed to delete key");
-    }
+  if (keys.length === 0) {
+    return (
+      <p className="rounded-lg border border-dashed py-10 text-center text-sm text-muted-foreground">
+        No API keys yet. Add one to start.
+      </p>
+    );
   }
 
   const usageByRef = new Map((usage ?? []).map((u) => [u.key_ref, u]));
 
-  if (keys.length === 0) {
-    return (
-      <div className="flex items-center justify-center rounded-lg border border-dashed py-10 text-sm text-muted-foreground">
-        No API keys added yet. Add your own Groq and Mistral keys to start running jobs.
-      </div>
-    );
-  }
-
   return (
-    <Table>
-      <TableHeader>
-        <TableRow>
-          <TableHead>Provider</TableHead>
-          <TableHead>Label</TableHead>
-          <TableHead>Key</TableHead>
-          <TableHead>Used today</TableHead>
-          <TableHead>Remaining</TableHead>
-          <TableHead>Added</TableHead>
-          <TableHead>Active</TableHead>
-          <TableHead className="text-right">Actions</TableHead>
-        </TableRow>
-      </TableHeader>
-      <TableBody>
-        {keys.map((key) => {
-          const keyUsage = usageByRef.get(`user-${key.id}`);
-          return (
-            <TableRow key={key.id}>
-              <TableCell>
-                <Badge variant="outline" className="capitalize font-normal">
-                  {key.provider}
-                </Badge>
-              </TableCell>
-              <TableCell className="font-medium">{key.label}</TableCell>
-              <TableCell className="font-mono text-xs text-muted-foreground">{key.masked_key}</TableCell>
-              <TableCell>
-                <UsageCell usage={keyUsage} />
-              </TableCell>
-              <TableCell>
-                <RemainingCell usage={keyUsage} />
-              </TableCell>
-              <TableCell className="text-xs text-muted-foreground">
-                {formatDistanceToNow(new Date(key.created_at), { addSuffix: true })}
-              </TableCell>
-              <TableCell>
-                <Switch checked={key.is_active} onCheckedChange={() => handleToggle(key.id)} />
-              </TableCell>
-              <TableCell className="text-right">
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="size-8 text-muted-foreground hover:text-destructive"
-                  onClick={() => handleDelete(key.id)}
-                >
-                  <Trash2 className="size-4" />
-                </Button>
-              </TableCell>
-            </TableRow>
-          );
-        })}
-      </TableBody>
-    </Table>
+    <>
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>Provider</TableHead>
+            <TableHead>Name</TableHead>
+            <TableHead>Works?</TableHead>
+            <TableHead>Used today</TableHead>
+            <TableHead>Left today</TableHead>
+            <TableHead>Added</TableHead>
+            <TableHead>In use</TableHead>
+            <TableHead className="text-right">Delete</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {keys.map((key) => {
+            const keyUsage = usageByRef.get(`user-${key.id}`);
+            return (
+              <TableRow key={key.id}>
+                <TableCell>
+                  <Badge variant="outline" className="font-normal capitalize">{key.provider}</Badge>
+                </TableCell>
+                <TableCell>
+                  <p className="font-medium">{key.label}</p>
+                  <p className="font-mono text-xs text-muted-foreground">{key.masked_key}</p>
+                </TableCell>
+                <TableCell><WorksCell apiKey={key} /></TableCell>
+                <TableCell><UsageCell usage={keyUsage} /></TableCell>
+                <TableCell><RemainingCell usage={keyUsage} /></TableCell>
+                <TableCell className="text-xs text-muted-foreground">
+                  {formatDistanceToNow(new Date(key.created_at), { addSuffix: true })}
+                </TableCell>
+                <TableCell>
+                  <Switch
+                    checked={key.is_active}
+                    aria-label={`Use ${key.label}`}
+                    onCheckedChange={() => run((t) => api.toggleApiKey(t, key.id))}
+                  />
+                </TableCell>
+                <TableCell className="text-right">
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="size-8 text-muted-foreground hover:text-destructive"
+                    aria-label={`Delete ${key.label}`}
+                    onClick={() => setToDelete(key)}
+                  >
+                    <Trash2 className="size-4" />
+                  </Button>
+                </TableCell>
+              </TableRow>
+            );
+          })}
+        </TableBody>
+      </Table>
+
+      <AlertDialog open={!!toDelete} onOpenChange={(open) => !open && setToDelete(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete the key &quot;{toDelete?.label}&quot;?</AlertDialogTitle>
+            <AlertDialogDescription>
+              It is removed from this app and can&apos;t be brought back. You would have to paste it again. To only pause it,
+              use the &quot;In use&quot; switch.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-white hover:bg-destructive/90"
+              onClick={() => {
+                const key = toDelete!;
+                setToDelete(null);
+                run((t) => api.deleteApiKey(t, key.id), "Key deleted");
+              }}
+            >
+              Delete
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
   );
 }

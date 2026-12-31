@@ -11,7 +11,6 @@ lifecycle this plugs into.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import uuid
 
@@ -56,44 +55,26 @@ async def release_run_lock(redis: Redis, run_id: str, token: str) -> None:
 
 
 async def heartbeat_run_lock(redis: Redis, run_id: str, token: str) -> None:
-    """Runs alongside the job, periodically extending the lock TTL so a
-    long-running job never has its own lock expire out from under it."""
-    try:
-        while True:
-            await asyncio.sleep(RUN_LOCK_HEARTBEAT_SECONDS)
-            lua = """
-            if redis.call("get", KEYS[1]) == ARGV[1] then
-                return redis.call("expire", KEYS[1], ARGV[2])
-            end
-            return 0
-            """
-            await redis.eval(lua, 1, run_lock_key(run_id), token, RUN_LOCK_TTL_SECONDS)
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        logger.warning("Run-lock heartbeat failed for %s", run_id, exc_info=True)
-
-
-@contextlib.asynccontextmanager
-async def run_lock_guard(redis: Redis, run_id: str):
-    """Convenience wrapper: acquires the lock + starts the heartbeat, yields
-    True/False (whether the lock was actually acquired), and always cleans
-    up on exit. Callers that fail to acquire should skip their run entirely
-    (see JobEngine.run for the "already running
-    elsewhere" log-and-return pattern)."""
-    token = await acquire_run_lock(redis, run_id)
-    if token is None:
-        yield False
-        return
-
-    heartbeat_task = asyncio.create_task(heartbeat_run_lock(redis, run_id, token))
-    try:
-        yield True
-    finally:
-        heartbeat_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await heartbeat_task
-        await release_run_lock(redis, run_id, token)
+    """Runs alongside the job, extending the lock so a long job never has it
+    expire. A Redis hiccup or restart must not end this: without the lock the
+    job would look dead and be started a second time."""
+    lua = """
+    local owner = redis.call("get", KEYS[1])
+    if owner == ARGV[1] then
+        return redis.call("expire", KEYS[1], ARGV[2])
+    elseif not owner then
+        redis.call("set", KEYS[1], ARGV[1], "EX", ARGV[2])
+        return 2
+    end
+    return 0
+    """
+    while True:
+        await asyncio.sleep(RUN_LOCK_HEARTBEAT_SECONDS)
+        try:
+            if await redis.eval(lua, 1, run_lock_key(run_id), token, RUN_LOCK_TTL_SECONDS) == 0:
+                logger.error("Run lock for %s was taken over by another process", run_id)
+        except Exception:
+            logger.warning("Run-lock heartbeat failed for %s; trying again", run_id, exc_info=True)
 
 
 async def request_pause(redis: Redis, run_id: str) -> None:

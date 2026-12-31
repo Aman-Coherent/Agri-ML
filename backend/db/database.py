@@ -59,6 +59,11 @@ def _add_missing_columns(sync_conn) -> None:
 
 async def init_db() -> None:
     async with engine.begin() as conn:
+        if _IS_SQLITE:
+            # The backend and the worker start at the same moment and both do
+            # this. Without the lock one of them crashed on "table already
+            # exists"; with it, the second waits and finds nothing to do.
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_add_missing_columns)
 

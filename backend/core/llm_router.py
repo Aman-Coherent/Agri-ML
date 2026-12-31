@@ -29,6 +29,7 @@ from __future__ import annotations
 import logging
 import re
 import ssl
+import time
 import weakref
 
 import litellm
@@ -37,11 +38,15 @@ from litellm.integrations.custom_logger import CustomLogger
 
 logger = logging.getLogger("llm_router")
 
+from backend.core.ai_capacity import Capacity
+from backend.core.key_check import refusal_text
 from backend.core.model_catalog import (
     GROQ_OVERFLOW_MODELS,
     GROQ_PRIMARY_MODELS,
+    GROQ_SEARCH_TAGS,
     MISTRAL_PRIMARY_MODELS,
     ModelSpec,
+    provider_for_tag,
 )
 
 # Every free Groq AND Mistral (key, model) deployment in ONE group: the
@@ -59,8 +64,10 @@ QUALITY_MODEL = "quality"  # user's Claude/OpenAI/custom key, if configured - fa
 # Baked into every Mistral deployment's litellm_params (see _deployment()'s
 # docstring for why NOT a generic per-call kwarg). Version-suffixed so a
 # future prompt edit starts a fresh cache instead of silently caching stale
-# text.
-MISTRAL_PROMPT_CACHE_KEY = "agri-analysis-v2"
+# text. Description Finder jobs (description_writer.py) send a different
+# static prompt, so they get their own key - see build_router().
+MISTRAL_PROMPT_CACHE_KEY = "agri-analysis-v5"
+DESCRIPTION_PROMPT_CACHE_KEY = "company-description-v2"
 
 # litellm has no request timeout by default (falls back to the underlying
 # SDK's default, ~600s). A single hung network call at that length can pin a
@@ -158,14 +165,17 @@ def _add_fanout(
         model_list.append(_deployment(model_name_group, key_ref, api_key, spec, extra_litellm_params))
 
 
-def build_router(user_keys: list[dict] | None = None) -> Router:
+def build_router(user_keys: list[dict] | None = None, prompt_cache_key: str = MISTRAL_PROMPT_CACHE_KEY) -> Router:
     """
     user_keys: list of {"id": str, "provider": "claude"|"openai"|"custom"|"groq"|"mistral",
                           "api_key": str, "model_name": str|None, "base_url": str|None}
+    prompt_cache_key: Mistral's cache key for the static prompt this job sends
+    (one router is built per job, and every job runs one kind of prompt).
     """
     user_keys = [uk for uk in (user_keys or []) if uk.get("api_key")]
 
     model_list: list[dict] = []
+    has_mistral = any(uk.get("provider") == "mistral" for uk in user_keys)
 
     def _user_key_ref(uk: dict) -> str:
         # Falls back to an object-identity-based ref for the (theoretical)
@@ -180,11 +190,16 @@ def build_router(user_keys: list[dict] | None = None) -> Router:
         key_ref = _user_key_ref(uk)
 
         if provider == "groq":
-            _add_fanout(model_list, AGRI_MODEL, key_ref, api_key, [*GROQ_PRIMARY_MODELS, *GROQ_OVERFLOW_MODELS])
+            specs = [*GROQ_PRIMARY_MODELS, *GROQ_OVERFLOW_MODELS]
+            if has_mistral:
+                # Web search only runs on these models, and shares their small
+                # daily quota. Mistral can do the analysis; it can't search.
+                specs = [s for s in specs if s.tag not in GROQ_SEARCH_TAGS]
+            _add_fanout(model_list, AGRI_MODEL, key_ref, api_key, specs)
         elif provider == "mistral":
             _add_fanout(
                 model_list, AGRI_MODEL, key_ref, api_key, MISTRAL_PRIMARY_MODELS,
-                extra_litellm_params={"prompt_cache_key": MISTRAL_PROMPT_CACHE_KEY},
+                extra_litellm_params={"prompt_cache_key": prompt_cache_key},
             )
         elif provider == "claude":
             model_list.append(
@@ -242,7 +257,7 @@ def build_router(user_keys: list[dict] | None = None) -> Router:
         # each a wasted attempt and ~1/3 of companies failing). Without it,
         # litellm's current logic cools a deployment down on its first 429
         # for as long as the provider's Retry-After says, and
-        # _DailyLimitCooldown below extends that for daily-limit errors.
+        # _LongCooldown below extends that for daily-limit errors.
         cooldown_time=15,
     )
 
@@ -262,12 +277,13 @@ def build_router(user_keys: list[dict] | None = None) -> Router:
     # go untracked. If real multi-process horizontal scaling is added later,
     # this needs a genuinely compatible Redis (5+) before re-enabling.
     router = Router(**router_kwargs)
-    _install_daily_limit_cooldown()
+    router.capacity = Capacity({m["model_info"]["id"]: m["litellm_params"].get("tpm") for m in model_list})
+    _install_long_cooldown()
     _ROUTERS.add(router)
     return router
 
 
-# ─────────── Daily-limit cooldown ───────────
+# ─────────── Long cooldowns: daily limits and refused keys ───────────
 #
 # Groq's free tier also has a tokens-PER-DAY cap per (key, model). Once it's
 # hit, every call to that deployment fails until the rolling window frees up
@@ -280,6 +296,10 @@ _ROUTERS: "weakref.WeakSet[Router]" = weakref.WeakSet()
 _RETRY_IN_RE = re.compile(r"try again in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:([\d.]+)s)?", re.I)
 _DAILY_LIMIT_RE = re.compile(r"per day|\bTPD\b|\bRPD\b", re.I)
 _DEFAULT_DAILY_COOLDOWN_S = 30 * 60
+# A key its provider refuses (401 wrong key, 402 no plan) rests with all its
+# models and is noted in router.capacity. litellm alone would keep trying a
+# 402 key for every company.
+_REFUSED_COOLDOWN_S = 12 * 3600
 
 
 def _parse_retry_in(message: str) -> float | None:
@@ -290,33 +310,75 @@ def _parse_retry_in(message: str) -> float | None:
     return hours * 3600 + minutes * 60 + seconds
 
 
-class _DailyLimitCooldown(CustomLogger):
+class _LongCooldown(CustomLogger):
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
         try:
-            message = str(kwargs.get("exception") or "")
-            if not _DAILY_LIMIT_RE.search(message):
-                return
+            exc = kwargs.get("exception")
+            message = str(exc or "")
             model_info = (kwargs.get("litellm_params") or {}).get("model_info") or {}
             deployment_id = model_info.get("id")
             if not deployment_id:
                 return
-            seconds = max(_parse_retry_in(message) or _DEFAULT_DAILY_COOLDOWN_S, 60.0)
-            for router in list(_ROUTERS):
-                if deployment_id in router.get_model_ids():
-                    router.cooldown_cache.add_deployment_to_cooldown(
-                        model_id=deployment_id,
-                        original_exception=kwargs.get("exception"),
-                        exception_status=429,
-                        cooldown_time=seconds,
-                    )
-            logger.info("Daily limit hit on %s - resting it for %.0f min", deployment_id, seconds / 60)
+            status = _status_of(exc)
+            key_ref, _, tag = deployment_id.partition("__")
+            if status in (401, 402):
+                for router in list(_ROUTERS):
+                    if key_ref in router.capacity.keys:
+                        router.capacity.refused.setdefault(key_ref, refusal_text(provider_for_tag(tag), status))
+                        for d in router.capacity.deployments:
+                            if d.partition("__")[0] == key_ref:
+                                _rest(router, d, exc, _REFUSED_COOLDOWN_S)
+                logger.warning("A key was refused (HTTP %s) and is not used any more in this run: %s", status, key_ref)
+            elif status in (403, 404):  # this model isn't available to this key
+                for router in list(_ROUTERS):
+                    _rest(router, deployment_id, exc, _REFUSED_COOLDOWN_S)
+            elif _DAILY_LIMIT_RE.search(message):
+                seconds = max(_parse_retry_in(message) or _DEFAULT_DAILY_COOLDOWN_S, 60.0)
+                for router in list(_ROUTERS):
+                    _rest(router, deployment_id, exc, seconds)
+                logger.info("Daily limit hit on %s - resting it for %.0f min", deployment_id, seconds / 60)
         except Exception:  # noqa: BLE001 - a logging hook must never break a request
-            logger.debug("daily-limit cooldown hook failed", exc_info=True)
+            logger.debug("cooldown hook failed", exc_info=True)
 
 
-def _install_daily_limit_cooldown() -> None:
-    if not any(isinstance(cb, _DailyLimitCooldown) for cb in litellm.callbacks):
-        litellm.callbacks.append(_DailyLimitCooldown())
+def _status_of(exc: Exception | None) -> int | None:
+    try:
+        status = int(getattr(exc, "status_code", None))
+    except (TypeError, ValueError):
+        status = None
+    # litellm reports a provider's 402 as a generic error; the text has it.
+    if status in (None, 400, 500) and re.search(r"\b402\b|billing_no_api_budget|need a subscription", str(exc or "")):
+        return 402
+    return status
+
+
+def _rest(router: Router, deployment_id: str, exc: Exception | None, seconds: float) -> None:
+    if deployment_id not in router.capacity.deployments:
+        return
+    router.capacity.resting[deployment_id] = time.monotonic() + seconds
+    router.cooldown_cache.add_deployment_to_cooldown(
+        model_id=deployment_id, original_exception=exc, exception_status=429, cooldown_time=seconds
+    )
+
+
+def _install_long_cooldown() -> None:
+    if not any(isinstance(cb, _LongCooldown) for cb in litellm.callbacks):
+        litellm.callbacks.append(_LongCooldown())
+
+
+def close_router(router: Router) -> None:
+    """litellm keeps every router it ever made in global lists (with its
+    keys, clients and counters), and each one slows down all later calls.
+    Call this when a job ends."""
+    own = {id(router), id(getattr(router, "lowesttpm_logger_v2", None))}
+    for name in (
+        "callbacks", "success_callback", "failure_callback", "_async_success_callback", "_async_failure_callback",
+        "input_callback", "_async_input_callback", "service_callback",
+    ):
+        registered = getattr(litellm, name, None)
+        if isinstance(registered, list):
+            registered[:] = [cb for cb in registered if id(cb) not in own and id(getattr(cb, "__self__", None)) not in own]
+    _ROUTERS.discard(router)
 
 
 def pick_groq_search_keys(user_keys: list[dict] | None = None) -> list[tuple[str, str]]:

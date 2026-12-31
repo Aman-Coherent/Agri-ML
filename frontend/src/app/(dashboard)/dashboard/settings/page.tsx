@@ -1,9 +1,12 @@
 "use client";
 
+import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Info } from "lucide-react";
+import { Info, Loader2, RefreshCw } from "lucide-react";
+import { toast } from "sonner";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { AddKeyDialog } from "@/components/settings/AddKeyDialog";
 import { ApiKeyTable } from "@/components/settings/ApiKeyTable";
@@ -14,6 +17,7 @@ import { api } from "@/lib/api";
 export default function SettingsPage() {
   const { data: token } = useBackendToken();
   const queryClient = useQueryClient();
+  const [isChecking, setIsChecking] = useState(false);
 
   const { data: keys, isLoading } = useQuery({
     queryKey: ["api-keys"],
@@ -41,35 +45,56 @@ export default function SettingsPage() {
     queryClient.invalidateQueries({ queryKey: ["api-key-usage-summary"] });
   }
 
+  async function checkKeys() {
+    setIsChecking(true);
+    try {
+      const checked = await api.checkApiKeys(token as string);
+      const tried = checked.filter((k) => k.is_active && k.checked_at);
+      const refused = tried.filter((k) => k.problem).length;
+      if (refused) toast.warning(`${refused} of ${tried.length} keys don't work. The reason is in the table.`);
+      else toast.success(`All ${tried.length} checked keys work.`);
+    } catch (err) {
+      toast.error((err as Error).message || "The keys could not be checked.");
+    } finally {
+      setIsChecking(false);
+      refetchKeys();
+    }
+  }
+
   return (
-    <div className="mx-auto max-w-4xl space-y-6">
+    <div className="mx-auto max-w-5xl space-y-6">
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Settings</h1>
         <p className="text-sm text-muted-foreground mt-1">
-          Manage the LLM API keys used for classification and product generation.
+          The AI keys this app works with.
         </p>
       </div>
 
       <Alert>
         <Info className="size-4" />
-        <AlertTitle>Bring your own API keys</AlertTitle>
+        <AlertTitle>Which keys do I need?</AlertTitle>
         <AlertDescription>
-          Jobs run only on the keys you add below — no shared keys are provided. Add a Groq key
-          to run classification, plus a Mistral key for product generation. Add several keys of
-          the same provider to spread the load across them. Claude or OpenAI can be added as an
-          optional quality fallback tier.
+          One working Groq or Mistral key is enough to run jobs. Groq is also needed for the web search (companies
+          without a website). Mistral&apos;s free plan no longer includes API use, so its keys need a paid plan. A
+          Jina key is optional and helps with websites that are hard to open.
         </AlertDescription>
       </Alert>
 
       <UsageOverview summary={usageSummary} isLoading={isSummaryLoading} />
 
       <Card>
-        <CardHeader className="flex flex-row items-center justify-between space-y-0">
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 space-y-0">
           <div>
-            <CardTitle>API Keys</CardTitle>
-            <CardDescription>Encrypted at rest. Never shared across users.</CardDescription>
+            <CardTitle>API keys</CardTitle>
+            <CardDescription>Stored encrypted on this PC. They are tried again before every run.</CardDescription>
           </div>
-          <AddKeyDialog token={token ?? null} onAdded={refetchKeys} />
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button size="sm" variant="outline" onClick={checkKeys} disabled={!token || isChecking || !keys?.length}>
+              {isChecking ? <Loader2 className="mr-1.5 size-4 animate-spin" /> : <RefreshCw className="mr-1.5 size-4" />}
+              Check keys
+            </Button>
+            <AddKeyDialog token={token ?? null} onAdded={refetchKeys} />
+          </div>
         </CardHeader>
         <CardContent>
           {isLoading ? (

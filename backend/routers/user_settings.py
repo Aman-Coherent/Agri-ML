@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -9,8 +8,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.auth.jwt_verify import AuthenticatedUser, get_current_user
+from backend.core.key_check import check_keys
 from backend.db.database import get_session
 from backend.db.models import UserApiKey
+from backend.routers.utc_time import UtcTime
 
 router = APIRouter(prefix="/api/settings/keys", tags=["settings"])
 
@@ -46,7 +47,16 @@ class ApiKeyOut(BaseModel):
     model_name: str | None
     base_url: str | None
     is_active: bool
-    created_at: datetime
+    created_at: UtcTime
+    problem: str | None = None  # why the provider refuses this key
+    checked_at: UtcTime | None = None
+
+    @classmethod
+    def of(cls, k: UserApiKey) -> "ApiKeyOut":
+        return cls(
+            id=k.id, provider=k.provider, label=k.label, masked_key=_mask(k.api_key), model_name=k.model_name,
+            base_url=k.base_url, is_active=k.is_active, created_at=k.created_at, problem=k.problem, checked_at=k.checked_at,
+        )
 
 
 class CreateApiKeyRequest(BaseModel):
@@ -72,19 +82,7 @@ async def list_keys(
 ):
     result = await session.execute(select(UserApiKey).where(UserApiKey.user_id == user.id))
     keys = result.scalars().all()
-    return [
-        ApiKeyOut(
-            id=k.id,
-            provider=k.provider,
-            label=k.label,
-            masked_key=_mask(k.api_key),
-            model_name=k.model_name,
-            base_url=k.base_url,
-            is_active=k.is_active,
-            created_at=k.created_at,
-        )
-        for k in keys
-    ]
+    return [ApiKeyOut.of(k) for k in keys]
 
 
 @router.post("", response_model=ApiKeyOut)
@@ -108,18 +106,9 @@ async def add_key(
     )
     session.add(key)
     await session.commit()
-    await session.refresh(key)
+    await check_keys(session, user.id, only=[key.id])
 
-    return ApiKeyOut(
-        id=key.id,
-        provider=key.provider,
-        label=key.label,
-        masked_key=_mask(body.api_key),
-        model_name=key.model_name,
-        base_url=key.base_url,
-        is_active=key.is_active,
-        created_at=key.created_at,
-    )
+    return ApiKeyOut.of(key)
 
 
 @router.post("/bulk", response_model=list[ApiKeyOut])
@@ -176,22 +165,19 @@ async def add_keys_bulk(
 
     session.add_all(created)
     await session.commit()
-    for k in created:
-        await session.refresh(k)
+    await check_keys(session, user.id, only=[k.id for k in created])
 
-    return [
-        ApiKeyOut(
-            id=k.id,
-            provider=k.provider,
-            label=k.label,
-            masked_key=_mask(k.api_key),
-            model_name=k.model_name,
-            base_url=k.base_url,
-            is_active=k.is_active,
-            created_at=k.created_at,
-        )
-        for k in created
-    ]
+    return [ApiKeyOut.of(k) for k in created]
+
+
+@router.post("/check", response_model=list[ApiKeyOut])
+async def check_all_keys(
+    user: AuthenticatedUser = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Asks every provider again whether the keys work (the "Check keys" button)."""
+    await check_keys(session, user.id)
+    return await list_keys(user, session)
 
 
 @router.patch("/{key_id}/toggle")

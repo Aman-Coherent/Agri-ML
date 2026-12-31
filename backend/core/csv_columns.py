@@ -1,9 +1,7 @@
 """
-Fuzzy CSV header detection used by routers/projects.py - turns an
-arbitrary real-world company-list CSV into (company_name, url, location,
-native/lead id) columns.
-
-Extracted verbatim from the original routers/projects.py implementation.
+CSV header detection used by routers/projects.py - suggests which columns of
+an arbitrary company list hold the company name, website, location and
+native/lead id. The user confirms the suggestion before the import.
 """
 from __future__ import annotations
 
@@ -16,7 +14,7 @@ import re
 # matches, so the most specific/common variant wins over a looser guess.
 COMPANY_NAME_ALIASES = [
     "company_name", "companyname", "company", "business_name", "businessname",
-    "business", "organization_name", "organisation_name", "organization",
+    "business", "trading_name", "organization_name", "organisation_name", "organization",
     "organisation", "org_name", "orgname", "supplier_name", "suppliername",
     "supplier", "firm_name", "firmname", "firm", "vendor_name", "vendorname",
     "vendor", "manufacturer_name", "manufacturer", "client_name", "clientname",
@@ -30,7 +28,7 @@ URL_ALIASES = [
 LOCATION_ALIASES = [
     "location", "address", "full_address", "fulladdress", "mailing_address",
     "hq_location", "headquarters", "hq", "city", "town", "state", "province",
-    "region", "country", "location_name", "city_country",
+    "region", "country", "county", "district", "postcode", "zip", "pincode", "location_name", "city_country",
 ]
 
 # A column whose normalized name contains one of these tokens holds
@@ -86,53 +84,54 @@ def normalize_header(header: str) -> str:
     return header.strip("_")
 
 
-def _is_metadata_column(norm: str) -> bool:
-    return any(token in _METADATA_TOKENS for token in norm.split("_"))
+# Headers that look like an alias but hold something else. "Email Address" is
+# not an address, "LinkedIn URL" is not the website, "Business Type" is not
+# the business, "Regional Manager" is not the region.
+_NOT_LOCATION = {"email", "mail", "e", "web", "website", "url", "ip", "phone", "mobile", "tel", "fax", "contact", "manager", "person", "owner", "director", "title", "status", "statement", "code"}
+_NOT_WEBSITE = {"linkedin", "facebook", "twitter", "instagram", "youtube", "tiktok", "email", "mail", "status", "source", "title", "manager", "visited", "logo", "image", "job"}
+_NOT_COMPANY = {"type", "types", "category", "email", "mail", "phone", "mobile", "tel", "website", "url", "web", "address", "city", "state", "country", "status", "size", "description", "industry", "sector", "contact", "person", "owner", "date", "registration", "turnover", "revenue", "employees", "first", "last", "sur", "middle", "user", "file", "product", "profile", "nature", "about", "linkedin"}
+_EMAIL_TOKENS = {"email", "emails", "mail", "emailid", "emailaddress"}
+
+
+def email_columns(fieldnames: list[str]) -> list[str]:
+    return [h for h in fieldnames if set(normalize_header(h).split("_")) & _EMAIL_TOKENS or "e_mail" in normalize_header(h)]
 
 
 def resolve_columns(fieldnames: list[str]) -> tuple[str | None, str | None, list[str], str | None]:
     """
-    Maps a CSV's actual headers onto (company_name_column, url_column,
-    location_columns, native_id_column). `location_columns` can be multiple
-    headers (e.g. separate City/State/Country columns) which get combined
-    into one string per row, since that's how most real-world exports are
-    structured. The id column is resolved first and taken out of the pool so
-    e.g. "Company ID" can never be mistaken for the company name.
+    Suggests (company_name_column, url_column, location_columns,
+    native_id_column) for a CSV's headers. Only a suggestion: the user
+    confirms or changes it before anything is imported (routers/projects.py).
+
+    `location_columns` can be several headers (separate City/State/Country
+    columns), combined into one text per row. The id column is resolved first
+    and taken out of the pool so "Company ID" can never be the company name.
     """
     id_col = resolve_native_id_column(fieldnames)
     pool = [(h, normalize_header(h)) for h in fieldnames if h != id_col]
 
-    def take_exact(aliases: list[str]) -> str | None:
-        for alias in aliases:
-            for i, (orig, norm) in enumerate(pool):
-                if norm == alias:
-                    return pool.pop(i)[0]
+    def matches(alias: str, norm: str, excluded: set[str]) -> bool:
+        """The alias as whole words: "city" is in "main_city" but not in
+        "electricity", "state" not in "estate_manager"."""
+        tokens = norm.split("_")
+        if not norm or set(tokens) & (_METADATA_TOKENS | excluded):
+            return False
+        return f"_{alias}_" in f"_{norm}_" or "".join(tokens) == alias.replace("_", "")
+
+    def take(aliases: list[str], excluded: set[str]) -> str | None:
+        for test in (lambda alias, norm: norm == alias, lambda alias, norm: matches(alias, norm, excluded)):
+            for alias in aliases:
+                for i, (orig, norm) in enumerate(pool):
+                    if test(alias, norm):
+                        return pool.pop(i)[0]
         return None
 
-    def take_fuzzy(aliases: list[str]) -> str | None:
-        for alias in aliases:
-            for i, (orig, norm) in enumerate(pool):
-                if norm and not _is_metadata_column(norm) and (alias in norm or norm in alias):
-                    return pool.pop(i)[0]
-        return None
-
-    company_col = take_exact(COMPANY_NAME_ALIASES) or take_fuzzy(COMPANY_NAME_ALIASES)
-    url_col = take_exact(URL_ALIASES) or take_fuzzy(URL_ALIASES)
-
-    location_cols: list[str] = []
-    for alias in LOCATION_ALIASES:
-        for i in range(len(pool) - 1, -1, -1):
-            orig, norm = pool[i]
-            if not norm:
-                continue
-            is_exact = norm == alias
-            is_fuzzy = not _is_metadata_column(norm) and (alias in norm or norm in alias)
-            if is_exact or is_fuzzy:
-                location_cols.append(orig)
-                pool.pop(i)
-
-    # Re-sort to match the CSV's original left-to-right column order so a
-    # combined "City, State, Country" string reads naturally.
-    location_cols = [h for h in fieldnames if h in location_cols]
-
+    company_col = take(COMPANY_NAME_ALIASES, _NOT_COMPANY)
+    url_col = take(URL_ALIASES, _NOT_WEBSITE)
+    # In the CSV's own left-to-right order, so "City, State, Country" reads
+    # naturally.
+    location_cols = [
+        orig for orig, norm in pool
+        if norm in LOCATION_ALIASES or any(matches(alias, norm, _NOT_LOCATION) for alias in LOCATION_ALIASES)
+    ]
     return company_col, url_col, location_cols, id_col

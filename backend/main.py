@@ -11,6 +11,8 @@ from backend.core.usage_tracker import enable_usage_capture
 from backend.db.database import init_db
 from backend.dependencies import close_connections
 from backend.routers import companies, export, jobs, projects, stream, usage, user_settings
+from backend.routers.export import delete_old_exports
+from backend.storage.upgrade import upgrade_old_results
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("main")
@@ -19,6 +21,8 @@ logger = logging.getLogger("main")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    await upgrade_old_results()
+    delete_old_exports()
     enable_usage_capture()
     logger.info("Database initialized")
     yield

@@ -56,18 +56,22 @@ _GPT_OSS_EXTRA = {"reasoning_effort": "low"}
 # gpt-oss-safeguard-20b (safety-tuned, 3 RPM), allam-2-7b (Arabic-focused,
 # 4K context), and the whisper/orpheus audio models — none are good fits for
 # plain classify/generate completions.
-# rpm here is what the ROUTER allows, not Groq's published 30 RPM: one
-# analysis call is ~5-6K tokens against an 8K TPM bucket, so a 2nd call in
-# the same minute is always a 429. litellm counts rpm before sending (its
-# token counts only update after a response), so rpm=1 is what actually
-# stops 50 concurrent companies from bursting into the same Groq bucket.
+# rpm here is what the ROUTER allows, not Groq's published 30 RPM: a call is
+# ~3-4K tokens against an 8K TPM bucket, so a 3rd one in the same minute is
+# always a 429. litellm counts rpm before sending (its token counts only
+# update after a response), so this is what actually stops 50 concurrent
+# companies from bursting into the same Groq bucket.
 GROQ_PRIMARY_MODELS: list[ModelSpec] = [
-    ModelSpec("groq/openai/gpt-oss-20b", "gpt-oss-20b", rpm=1, tpm=8_000, rpd=1_000, tpd=200_000, extra=_GPT_OSS_EXTRA),
-    ModelSpec("groq/openai/gpt-oss-120b", "gpt-oss-120b", rpm=1, tpm=8_000, rpd=1_000, tpd=200_000, extra=_GPT_OSS_EXTRA),
+    ModelSpec("groq/openai/gpt-oss-20b", "gpt-oss-20b", rpm=2, tpm=8_000, rpd=1_000, tpd=200_000, extra=_GPT_OSS_EXTRA),
+    ModelSpec("groq/openai/gpt-oss-120b", "gpt-oss-120b", rpm=2, tpm=8_000, rpd=1_000, tpd=200_000, extra=_GPT_OSS_EXTRA),
     # Groq lists this as a "preview" model (may be discontinued at short
     # notice) - re-check the deprecations page if it starts 404ing.
-    ModelSpec("groq/qwen/qwen3.8-27b", "qwen3.8-27b", rpm=1, tpm=8_000, rpd=1_000, tpd=200_000),
+    # Takes at most 7,000 tokens per request on free keys (seen live, Dec 2026).
+    ModelSpec("groq/qwen/qwen3.8-27b", "qwen3.8-27b", rpm=2, tpm=7_000, rpd=1_000, tpd=200_000),
 ]
+
+# The models url_reader.GroqSearchPool uses for web search.
+GROQ_SEARCH_TAGS = ("gpt-oss-20b", "gpt-oss-120b")
 
 # Previously llama-3.1-8b-instant (bigger daily budget, weaker model), but
 # Groq shut it down for free/developer tiers on 2026-08-16 and its official

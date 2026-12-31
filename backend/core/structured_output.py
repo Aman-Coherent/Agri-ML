@@ -36,6 +36,7 @@ from typing import TypeVar
 from litellm import Router
 from pydantic import BaseModel, ValidationError
 
+from backend.core.ai_capacity import SourceTooLong, complete
 from backend.core.model_catalog import provider_for_tag
 from backend.core.usage_tracker import record_usage
 
@@ -122,6 +123,18 @@ def schema_hint(model_cls: type[BaseModel]) -> str:
     return object_repr(schema, "")
 
 
+async def generate_about_source(build_messages, url_read, router: Router, model: str, **kwargs):
+    """generate_structured() on a source text; when the text is too long for
+    the model (or for a free key's per-minute limit), again with less of it.
+    `build_messages(url_read)` makes the prompt."""
+    for share in (1.0, 0.6, 0.3):
+        try:
+            return await generate_structured(router, model, messages=build_messages(url_read.shortened(share)), **kwargs)
+        except SourceTooLong as exc:
+            error = exc
+    raise error
+
+
 async def generate_structured(
     router: Router,
     model: str,
@@ -162,8 +175,10 @@ async def generate_structured(
     last_raw: str | None = None
 
     for attempt in range(max_retries + 1):
+        # Outside the try below: "no quota" is not "your answer was invalid".
         try:
-            response = await router.acompletion(
+            response = await complete(
+                router,
                 model=model,
                 messages=working_messages,
                 response_format={"type": "json_object"},
@@ -171,6 +186,14 @@ async def generate_structured(
                 max_tokens=max_tokens,
                 **(extra_params or {}),
             )
+        except Exception as exc:
+            # Groq refuses to hand over a broken JSON answer: just ask again.
+            if "json_validate_failed" not in str(exc) and "Failed to generate JSON" not in str(exc):
+                raise
+            last_error = exc
+            continue
+        last_raw = None
+        try:
             await _capture_usage(router, response)
             last_raw = response.choices[0].message.content
             if not last_raw or not last_raw.strip():

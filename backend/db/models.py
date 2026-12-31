@@ -58,6 +58,9 @@ class UserApiKey(Base):
     model_name: Mapped[str | None] = mapped_column(sa.String(120), nullable=True)  # for custom providers
     base_url: Mapped[str | None] = mapped_column(sa.String(255), nullable=True)  # for custom OpenAI-compatible
     is_active: Mapped[bool] = mapped_column(sa.Boolean, default=True)
+    # Why the provider refuses this key (key_check.py); NULL = no known problem.
+    problem: Mapped[str | None] = mapped_column(sa.String(300), nullable=True)
+    checked_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), default=_now)
 
     owner: Mapped[User] = relationship(back_populates="api_keys")
@@ -101,6 +104,7 @@ class Job(Base):
     done: Mapped[int] = mapped_column(sa.Integer, default=0)
     failed: Mapped[int] = mapped_column(sa.Integer, default=0)
     skipped: Mapped[int] = mapped_column(sa.Integer, default=0)
+    needs_source: Mapped[int | None] = mapped_column(sa.Integer, nullable=True, default=0)
 
     model_preferences: Mapped[str | None] = mapped_column(sa.Text, nullable=True)  # JSON blob
 
@@ -131,9 +135,11 @@ class CompanyInput(Base):
     company_name: Mapped[str] = mapped_column(sa.String(255))
     location: Mapped[str | None] = mapped_column(sa.String(255), nullable=True)
     url: Mapped[str | None] = mapped_column(sa.String(500), nullable=True)
+    # Website derived from the company's business e-mail: a second place to look.
+    alt_url: Mapped[str | None] = mapped_column(sa.String(500), nullable=True)
 
     status: Mapped[str] = mapped_column(sa.String(32), default="pending", index=True)
-    # pending | running | done | failed
+    # pending | done | needs_source (no trustworthy source found) | failed
 
     # URL read tracking
     url_read_source: Mapped[str | None] = mapped_column(sa.String(32), nullable=True)
@@ -141,8 +147,9 @@ class CompanyInput(Base):
     url_read_success: Mapped[bool | None] = mapped_column(sa.Boolean, nullable=True)
     url_markdown_tokens: Mapped[int | None] = mapped_column(sa.Integer, nullable=True)
     url_error: Mapped[str | None] = mapped_column(sa.String(200), nullable=True)
+    source_url: Mapped[str | None] = mapped_column(sa.String(500), nullable=True)  # page the facts came from
 
-    # Agriculture analysis result (see core/models.AgriProfile)
+    # Analysis result (see core/models.AgriProfile)
     description: Mapped[str | None] = mapped_column(sa.Text, nullable=True)
     is_agriculture: Mapped[bool | None] = mapped_column(sa.Boolean, nullable=True)
     roles_json: Mapped[str | None] = mapped_column(sa.Text, nullable=True)  # JSON list of ResolvedRole
@@ -150,7 +157,12 @@ class CompanyInput(Base):
     display_label: Mapped[str | None] = mapped_column(sa.String(500), nullable=True)
     classification_confidence: Mapped[float | None] = mapped_column(sa.Float, nullable=True)
 
+    confidence_level: Mapped[str | None] = mapped_column(sa.String(16), nullable=True)  # High | Medium | Low
+
     products_count: Mapped[int] = mapped_column(sa.Integer, default=0)
+    # Products really named in a source. NULL only until backfill_proven_counts()
+    # has handled results from before December 2026.
+    proven_count: Mapped[int | None] = mapped_column(sa.Integer, nullable=True)
     processing_time_ms: Mapped[int | None] = mapped_column(sa.Integer, nullable=True)
     error_message: Mapped[str | None] = mapped_column(sa.Text, nullable=True)
 

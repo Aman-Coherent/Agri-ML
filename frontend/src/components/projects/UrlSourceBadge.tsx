@@ -1,50 +1,38 @@
-import { Globe, Bot, MapPin, CircleSlash, Search } from "lucide-react";
+import { CircleHelp, Globe, Search } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 
-const SOURCE_CONFIG: Record<
-  string,
-  { label: string; icon: React.ElementType; className: string }
-> = {
-  direct_fetch: {
-    label: "Website",
-    icon: Globe,
-    className: "bg-emerald-500/15 text-emerald-500 border-emerald-500/30",
-  },
-  jina_reader: {
-    label: "Website",
-    icon: Globe,
-    className: "bg-emerald-500/15 text-emerald-500 border-emerald-500/30",
-  },
-  compound_beta: {
-    label: "AI Browse",
-    icon: Bot,
-    className: "bg-blue-500/15 text-blue-500 border-blue-500/30",
-  },
+const WEBSITE = {
+  label: "Website",
+  icon: Globe,
+  className: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-500 border-emerald-500/30",
+};
+const NONE = {
+  label: "No source",
+  icon: CircleHelp,
+  className: "bg-amber-500/15 text-amber-600 dark:text-amber-500 border-amber-500/30",
+};
+const SOURCES: Record<string, typeof WEBSITE> = {
+  direct_fetch: WEBSITE,
+  jina_reader: WEBSITE,
+  compound_beta: WEBSITE,
   web_search: {
     label: "Web search",
     icon: Search,
-    className: "bg-blue-500/15 text-blue-500 border-blue-500/30",
+    className: "bg-blue-500/15 text-blue-600 dark:text-blue-500 border-blue-500/30",
   },
-  name_location: {
-    label: "Name/Location",
-    icon: MapPin,
-    className: "bg-amber-500/15 text-amber-500 border-amber-500/30",
-  },
-  none: {
-    label: "No source",
-    icon: CircleSlash,
-    className: "bg-muted text-muted-foreground",
-  },
+  name_location: NONE,
+  none: NONE,
 };
 
+/** Where the facts about a company came from. Nothing until it is processed. */
 export function UrlSourceBadge({ source }: { source: string | null }) {
-  const config = SOURCE_CONFIG[source ?? "none"] ?? SOURCE_CONFIG.none;
-  const Icon = config.icon;
+  if (!source) return <span className="text-xs text-muted-foreground">—</span>;
+  const config = SOURCES[source] ?? NONE;
   return (
     <Badge variant="outline" className={cn("gap-1 font-normal", config.className)}>
-      <Icon className="size-3" />
+      <config.icon className="size-3" />
       {config.label}
     </Badge>
   );

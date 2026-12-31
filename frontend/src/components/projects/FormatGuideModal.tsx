@@ -18,16 +18,16 @@ export function FormatGuideModal() {
       <DialogTrigger
         render={
           <Button variant="link" size="sm" className="h-auto p-0 text-xs">
-            <FileText className="mr-1 size-3.5" /> View required CSV format
+            <FileText className="mr-1 size-3.5" /> What should the file look like?
           </Button>
         }
       />
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>CSV Format Guide</DialogTitle>
+          <DialogTitle>What the file should look like</DialogTitle>
           <DialogDescription>
-            Your file must be UTF-8 encoded with a header row. Column names don&apos;t need to
-            match exactly — we auto-detect common variants for each field below.
+            A CSV file with the column names in the first row. The names don&apos;t have to match exactly: the columns are
+            recognised, and you check them before anything is saved. From Excel: File &gt; Save as &gt; CSV UTF-8.
           </DialogDescription>
         </DialogHeader>
 
@@ -54,8 +54,8 @@ export function FormatGuideModal() {
             <p className="text-muted-foreground text-xs mt-0.5">
               e.g. &quot;rasiseeds.com&quot;. Matches <code>url</code>, <code>website</code>,{" "}
               <code>domain</code>, <code>homepage</code>, <code>link</code>, etc. The homepage and its
-              product pages are read to find real roles and products. Without a website, the web is
-              searched by company name + location instead.
+              product pages are read to learn what the company really does. Without one, the domain of
+              its e-mail and a web search are tried.
             </p>
           </div>
           <div className="rounded-md border p-3">
@@ -80,9 +80,8 @@ export function FormatGuideModal() {
         </div>
 
         <p className="text-xs text-muted-foreground">
-          Maximum 200,000 rows per upload. After uploading, you&apos;ll see exactly which columns
-          were detected before launching the job. Rows missing a company name are skipped and
-          reported after upload.
+          Up to 10 lakh (1,000,000) companies per file. Rows without a Lead ID or company name are left out, and you see
+          how many. E-mail addresses are never stored; only the domain of a business e-mail is used as a place to look.
         </p>
       </DialogContent>
     </Dialog>

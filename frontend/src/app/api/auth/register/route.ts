@@ -2,22 +2,23 @@ import bcrypt from "bcryptjs";
 import { NextResponse } from "next/server";
 
 import { prisma } from "@/lib/prisma";
+import { findUserByEmail, normalizeEmail } from "@/lib/users";
 
 export async function POST(request: Request) {
   const body = await request.json().catch(() => null);
-  const name = body?.name as string | undefined;
-  const email = body?.email as string | undefined;
-  const password = body?.password as string | undefined;
+  const name = typeof body?.name === "string" ? body.name.trim().slice(0, 100) : "";
+  const email = normalizeEmail(body?.email);
+  const password = body?.password;
 
-  if (!email || !password || password.length < 8) {
+  // bcrypt only looks at the first 72 bytes of a password.
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || typeof password !== "string" || password.length < 8 || Buffer.byteLength(password) > 72) {
     return NextResponse.json(
-      { error: "Email and a password of at least 8 characters are required." },
+      { error: "Please enter a valid e-mail address and a password of 8 to 72 characters." },
       { status: 400 }
     );
   }
 
-  const existing = await prisma.user.findUnique({ where: { email } });
-  if (existing) {
+  if (await findUserByEmail(email)) {
     return NextResponse.json(
       { error: "An account with this email already exists. Try signing in instead." },
       { status: 409 }

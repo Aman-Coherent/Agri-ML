@@ -14,9 +14,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "ProductGen AI — Supply Chain Classification & Product Generation",
-  description:
-    "Classify companies into supply chain roles and generate realistic product catalogs at scale, powered by LLMs reading company websites directly.",
+  title: "Agri Company Finder",
+  description: "Finds the entity, roles, products and services of companies from their own websites, with proof.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
